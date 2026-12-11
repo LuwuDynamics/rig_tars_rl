@@ -25,7 +25,8 @@ DT = 0.02                                                 # table period [s] = t
 # (the sneeze was dropped: at full speed on the real robot its 0.2 s forward snap tipped the whole robot over, 2026-11-02; it stays in the simulator only)
 NAMES = ['nod', 'bow', 'headbang',                                                 # show motions (tried on the real robot at 50 % and 100 %)
          'happy', 'sad', 'angry', 'scared', 'surprised', 'shy', 'curious', 'sleepy', 'proud', 'laugh', 'loving', 'impatient',     # emotions (TALL; tried on the real robot at 50 % and 100 %)
-         'wave', 'cheer', 'windmill', 'robotdance', 'swim', 'twist']                                                             # arm motions (READY; simulator only until tried on the real robot)
+         'wave', 'cheer', 'windmill', 'robotdance', 'swim', 'twist',                                                             # arm motions (READY; tried on the real robot)
+         'crawl_alt', 'crawl_sync', 'pinwheel', 'frontflip', 'backflip']                                                         # floor crawl tables & IMU-closed-loop rolling motions
 MIN_TILT_LIMIT = 40.0                                     # deg: the abort threshold is max(this, peak pitch + 20 deg), rounded up to 5 deg, at most 80
 MAX_TILT_LIMIT = 80.0
 READY_TILT_LIMIT = 25.0                                    # deg: READY motions keep the torso upright on its base (simulator: <= 5 deg, real hold: <= 4 deg); more = it is tipping
@@ -51,10 +52,14 @@ def sample(name):
     hl[-1] = hr[-1] = z[-1] = 0
     assert np.abs(hl).max() < 32000 and np.abs(z).max() < 32000
     peak = math.degrees(max(np.abs(hl).max(), np.abs(hr).max()) / 1000.0)
-    ready = fm.MOTIONS[name]['family'] == 'ready'               # the arms swing, the torso does not pitch: the hip angle says nothing about the tilt
-    limit = READY_TILT_LIMIT if ready else min(MAX_TILT_LIMIT, max(MIN_TILT_LIMIT, 5.0 * math.ceil((peak + 20.0) / 5.0)))
+    fam = fm.MOTIONS[name]['family']
+    ready = fam == 'ready'               # the arms swing, the torso does not pitch: the hip angle says nothing about the tilt
+    if fam in ('floor', 'roll'):
+        limit = float(fm.MOTIONS[name]['tilt_limit'])
+    else:
+        limit = READY_TILT_LIMIT if ready else min(MAX_TILT_LIMIT, max(MIN_TILT_LIMIT, 5.0 * math.ceil((peak + 20.0) / 5.0)))
     speed = max(np.abs(np.diff(hl)).max(), np.abs(np.diff(hr)).max()) / 1000.0 / DT
-    return dict(name=name, n=n, hl=hl, hr=hr, z=z, limit=limit, peak=peak, hip_speed=speed, face=fm.MOTIONS[name].get('face'), ready=ready)
+    return dict(name=name, n=n, hl=hl, hr=hr, z=z, limit=limit, peak=peak, hip_speed=speed, face=fm.MOTIONS[name].get('face'), ready=ready, fam=fam)
 
 
 def arr(name, suffix, v):

@@ -29,6 +29,8 @@ uint8_t actionLoop_FLAG = 0;
 char g_calib_error_msg[48] = {0};
 
 std::atomic<int> calibrate_mode{0};
+static std::atomic<bool> s_servo_torque_enabled{true};
+static std::atomic<uint32_t> s_torque_seq{0};
 int init_flag = 0;
 float vx = 0.0;
 float vyaw = 0.0;
@@ -43,6 +45,22 @@ void set_action_loop_flag(uint8_t flag) {
     actionLoop_FLAG = 0;
     vx = 0.0f;
     vyaw = 0.0f;
+}
+
+bool tars_servo_torque_enabled() {
+    return s_servo_torque_enabled.load(std::memory_order_acquire);
+}
+
+void tars_set_servo_torque(bool enable) {
+    tars_set_vx(0);
+    tars_set_vyaw(0);
+    Action_ID = 0;
+    if (!enable) {
+        tars_rl_motion_stop();
+    }
+    s_servo_torque_enabled.store(enable, std::memory_order_release);
+    s_torque_seq.fetch_add(1, std::memory_order_acq_rel);
+    ESP_LOGI(TAG, "All servos torque %s", enable ? "ENABLED" : "DISABLED (limp mode)");
 }
 
 bool WriteZeroPos() {
@@ -156,6 +174,8 @@ bool FinishCalibration() {
     display->SetCalibrationGuide(false);
     EnableAllMotor(1);
     display->SetEmotion("neutral");
+    s_servo_torque_enabled.store(true, std::memory_order_release);
+    s_torque_seq.fetch_add(1, std::memory_order_acq_rel);
     tars_rl_start_after_calibration();
     calibrate_mode = 0;
     return true;
@@ -241,16 +261,66 @@ void robot_control() {
     static uint32_t counter = 0;
     static uint32_t counter2 = 0;
     static uint8_t read_id = 1;
+    static uint32_t torque_tick = 0;
+    static uint8_t torque_idx = 0;
+    static uint32_t last_torque_seq = 0;
+    static int disable_burst = 0;
+    static int enable_burst = 0;
 
     counter++;
     counter2++;
+    torque_tick++;
 
-    if (Action_ID == reset_ID) {
-        Reset();
+    const uint32_t seq = s_torque_seq.load(std::memory_order_acquire);
+    const bool torque_on = s_servo_torque_enabled.load(std::memory_order_acquire);
+    if (seq != last_torque_seq) {
+        last_torque_seq = seq;
+        if (torque_on) {
+            disable_burst = 0;
+            enable_burst = MOTOR_NUM * 3;
+            tars_rl_reset_ctrl();
+        } else {
+            enable_burst = 0;
+            disable_burst = MOTOR_NUM * 5;
+        }
     }
 
+    if (Action_ID == reset_ID) {
+        if (torque_on) {
+            Reset();
+        } else {
+            Action_ID = 0;
+        }
+    }
+
+    bool sent_torque_cmd = false;
     if (calibrate_mode == 0) {
-        tars_gait_update();
+        if (tars_log_owns_servos()) {
+            // 串口日志/测试工具正在接管舵机，不干预总线
+        } else if (!torque_on) {
+            // 全舵机卸力模式：停止步态/平衡/自动爬起输出，仅发卸力帧（初始连发 5 轮，之后约 1 Hz 保活）
+            if (disable_burst > 0) {
+                if ((torque_tick & 1u) == 0) {
+                    EnableMotor((uint8_t)((torque_idx % MOTOR_NUM) + 1), 0);
+                    torque_idx = (uint8_t)((torque_idx + 1) % MOTOR_NUM);
+                    disable_burst--;
+                    sent_torque_cmd = true;
+                }
+            } else if (torque_tick % 167 == 0) {
+                EnableMotor((uint8_t)((torque_idx % MOTOR_NUM) + 1), 0);
+                torque_idx = (uint8_t)((torque_idx + 1) % MOTOR_NUM);
+                sent_torque_cmd = true;
+            }
+        } else if (enable_burst > 0) {
+            if ((torque_tick & 1u) == 0) {
+                EnableMotor((uint8_t)((torque_idx % MOTOR_NUM) + 1), 1);
+                torque_idx = (uint8_t)((torque_idx + 1) % MOTOR_NUM);
+                enable_burst--;
+                sent_torque_cmd = true;
+            }
+        } else {
+            tars_gait_update();
+        }
     }
 
     if (counter2 % 20 == 0) {
@@ -260,7 +330,7 @@ void robot_control() {
     if (tars_log_owns_bus()) {
         // 日志/测试模式：由 tars_log 每 2 ms 轮流读回三个舵机(100 Hz)，替代下面每 100 ms 读一个的慢速轮询
         tars_log_bus_tick();
-    } else if (counter % 50 == 0) {
+    } else if (!sent_torque_cmd && counter >= 50) {
         ReadMotorState(read_id);
         counter = 0;
         read_id++;

@@ -58,7 +58,9 @@ typedef enum {
     TARS_S_STAND = 0, TARS_S_WALK_F, TARS_S_WALK_B, TARS_S_TURN_L, TARS_S_TURN_R,
     TARS_S_FALLEN, TARS_S_GETUP1, TARS_S_GETUP2A, TARS_S_GETUP2B, TARS_S_GETUP2C, TARS_S_FAILED,
     TARS_S_GETUP_NN,               /* the learned (neural network) get-up                                                                              */
-    TARS_S_MOTION                  /* appended last: a show motion from a table; the numbers of the other states did not change                        */
+    TARS_S_MOTION,                 /* a show motion from a table (also floor crawls when tilt_limit_deg >= 175)                                        */
+    TARS_S_RECOVER,                /* appended: escape from side-lying (|up[1]| > 0.8) or upside-down (up[2] < -0.5) onto front/back -> GETUP_NN       */
+    TARS_S_ROLL                    /* appended: IMU-closed-loop rolling motions (frontflip +360, backflip -360, pinwheel +1080)                        */
 } tars_state_t;
 
 typedef struct {
@@ -151,6 +153,20 @@ typedef struct {
     int   attempts;
     float hc, zc;                  /* slew-rate limited hip / lift commands */
     int   getup_sign;              /* +1 lying on back, -1 lying on front   */
+    /* side-lying / upside-down self-recovery (TARS_S_RECOVER) */
+    int   recover_kind;            /* +1 right-side down, -1 left-side down, 2 upside-down (up[2] < -0.5) */
+    float recover_ok_t;            /* s the robot has stayed clear of the stuck posture */
+    float recover_q[3];            /* slew-limited targets during TARS_S_RECOVER */
+    /* IMU-closed-loop acrobatic rolling (TARS_S_ROLL: frontflip, backflip, pinwheel) */
+    int   roll_dir;                /* +1 forward, -1 backward */
+    int   roll_target_revs;        /* 1 (frontflip/backflip) or 3 (pinwheel) */
+    int   roll_revs;               /* completed revolutions */
+    int   roll_phase;              /* 0 tip, 1 overhead, 2 getup-launch, 3 upside-down push, 4 retry-relax, 5 momentum-coast */
+    int   roll_retries;
+    int   roll_seen_inv;           /* passed through upside-down (up[2] < -0.55) during overhead */
+    int   roll_abort;
+    float roll_t;                  /* elapsed time in current roll phase */
+    float roll_q[3];               /* slew-limited targets during TARS_S_ROLL */
 } tars_ctrl_t;
 
 /* 1 if every parameter of a gait lies inside the ranges the gait search used (+2 % of the range); a gait that arrives over the serial line must pass */

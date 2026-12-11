@@ -345,6 +345,69 @@ def impatient(t):
 EMOTIONS = ['happy', 'sad', 'angry', 'scared', 'surprised', 'shy', 'curious', 'sleepy', 'proud', 'laugh']          # the ten main ones; loving and impatient are extras
 
 
+# ================================================================================================ FLOOR & ACROBATIC family (crawl_alt, crawl_sync, pinwheel, frontflip, backflip)
+# Gentle arm-catching lie-down (CMA-ES, 30/30 randomized: screen stays >= 36 mm off floor, landing speed 0.04 m/s)
+_LD_Q = [(0.0, 0.0), (0.35, 0.7927), (0.70, 1.1491), (1.05, -1.0934), (1.45, -0.9631), (1.90, -0.7631), (2.35, -0.80)]
+_LD_Z = [(0.0, 0.0), (0.35, -0.01239), (0.70, 0.00050), (1.05, 0.01169), (1.45, 0.00698), (1.90, 0.01374), (2.35, 0.0)]
+_LD_T = 2.35
+
+
+@motion('crawl_alt', '匍匐爬行', 'gentle lie-down + CMA-ES low-load alternating 2-leg crawl (~7 cm/s, hip load 53%) + auto get-up', 8.5, 'floor', SIDE, tilt_limit=180.0)
+def crawl_alt(t):
+    if t < _LD_T:
+        q = kf(t, _LD_Q)
+        return (q, q, kf(t, _LD_Z))
+    tc = t - _LD_T
+    T_crawl = 5.5
+    if tc < T_crawl:
+        g = ramp(tc, 0.0, 0.45) * (1.0 - ramp(tc, T_crawl - 0.35, T_crawl))
+        ph = TWO_PI * 1.2780 * tc
+        phr = ph + math.pi
+        hl = (1.0 - g) * (-0.80) + g * (-0.5601 - 0.0299 * math.cos(ph) + 0.5201 * math.sin(ph) + 0.0455 * math.cos(2 * ph) - 0.0794 * math.sin(2 * ph))
+        hr = (1.0 - g) * (-0.80) + g * (-0.5601 - 0.0299 * math.cos(phr) + 0.5201 * math.sin(phr) + 0.0455 * math.cos(2 * phr) - 0.0794 * math.sin(2 * phr))
+        z = g * (-0.00204 - 0.00857 * math.cos(2 * ph) + 0.01031 * math.sin(2 * ph))
+        return (max(-2.35, min(2.35, hl)), max(-2.35, min(2.35, hr)), max(-0.014, min(0.014, z)))
+    u = smooth((tc - T_crawl) / 0.60)
+    q = -0.80 * (1.0 - u)
+    return (q, q, 0.0)
+
+
+@motion('crawl_sync', '海豹撑爬', 'gentle lie-down + CMA-ES low-load sync 2-leg seal crawl (~5.6 cm/s) + auto get-up', 8.5, 'floor', SIDE, tilt_limit=180.0)
+def crawl_sync(t):
+    if t < _LD_T:
+        q = kf(t, _LD_Q)
+        return (q, q, kf(t, _LD_Z))
+    tc = t - _LD_T
+    T_crawl = 5.5
+    if tc < T_crawl:
+        g = ramp(tc, 0.0, 0.45) * (1.0 - ramp(tc, T_crawl - 0.35, T_crawl))
+        ph = TWO_PI * 1.6700 * tc
+        q = (1.0 - g) * (-0.80) + g * (-0.9378 - 0.3633 * math.cos(ph) + 0.5448 * math.sin(ph) + 0.0920 * math.cos(2 * ph) + 0.1060 * math.sin(2 * ph))
+        z = g * (0.00475 - 0.01380 * math.cos(ph) + 0.00356 * math.sin(ph))
+        q = max(-2.35, min(2.35, q))
+        return (q, q, max(-0.014, min(0.014, z)))
+    u = smooth((tc - T_crawl) / 0.60)
+    q = -0.80 * (1.0 - u)
+    return (q, q, 0.0)
+
+
+# IMU-closed-loop rolling motions (handled by tars_ctrl.c TARS_S_ROLL when |tilt_limit_deg| >= 300):
+# +360 = 1 fwd rev (frontflip), -360 = 1 back rev (backflip), +1080 = 3 continuous fwd revs (pinwheel)
+@motion('pinwheel', '风火轮疾走', 'IMU-closed-loop 3-revolution continuous forward tumble run + auto stand-up', 0.02, 'roll', SIDE, tilt_limit=1080.0)
+def pinwheel(t):
+    return (0.0, 0.0, 0.0)
+
+
+@motion('frontflip', '前滚翻', 'IMU-closed-loop 360-deg forward somersault + auto stand-up', 0.02, 'roll', SIDE, tilt_limit=360.0)
+def frontflip(t):
+    return (0.0, 0.0, 0.0)
+
+
+@motion('backflip', '后滚翻', 'IMU-closed-loop 360-deg backward somersault + auto stand-up', 0.02, 'roll', SIDE, tilt_limit=-360.0)
+def backflip(t):
+    return (0.0, 0.0, 0.0)
+
+
 # ================================================================================================ medley: the motions chained
 _MEDLEY = [('robotdance', 0.0, _RD_END + 0.2), ('wave', 0.6, 5.4), ('cheer2', 0.6, 5.2), ('bow', 0.0, 5.0), ('sneeze', 0.6, 5.7), ('headbang', 0.6, 6.9)]
 _MEDLEY_FN = dict(robotdance=robotdance, wave=wave, cheer2=cheer2, bow=bow, sneeze=sneeze, headbang=headbang)

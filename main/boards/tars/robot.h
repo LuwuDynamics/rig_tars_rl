@@ -18,6 +18,8 @@ bool FinishCalibration();
 void RequestCalibrationCompletion();
 void robot_control();
 void set_action_loop_flag(uint8_t flag);
+void tars_set_servo_torque(bool enable);
+bool tars_servo_torque_enabled();
 
 extern float vx;
 extern float vyaw;

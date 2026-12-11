@@ -29,7 +29,8 @@ int tars_gait_in_range(const tars_gait_t *g)
 const char *tars_state_name(tars_state_t s)
 {
     static const char *n[] = {"STAND", "WALK_F", "WALK_B", "TURN_L", "TURN_R", "FALLEN",
-                              "GETUP1", "GETUP2A", "GETUP2B", "GETUP2C", "FAILED", "GETUP_NN", "MOTION"};
+                              "GETUP1", "GETUP2A", "GETUP2B", "GETUP2C", "FAILED", "GETUP_NN", "MOTION",
+                              "RECOVER", "ROLL"};
     return (unsigned)s < sizeof(n) / sizeof(n[0]) ? n[s] : "?";
 }
 
@@ -93,6 +94,13 @@ void tars_ctrl_reset(tars_ctrl_t *c)
     c->motion_phase = c->motion_abort = 0;
     c->motion_t = c->motion_tilt_t = c->motion_leg_t = c->motion_wait = 0.0f;
     memset(c->motion_q, 0, sizeof(c->motion_q));
+    c->recover_kind = 0;
+    c->recover_ok_t = 0.0f;
+    memset(c->recover_q, 0, sizeof(c->recover_q));
+    c->roll_dir = 1;
+    c->roll_target_revs = c->roll_revs = c->roll_phase = c->roll_retries = c->roll_seen_inv = c->roll_abort = 0;
+    c->roll_t = 0.0f;
+    memset(c->roll_q, 0, sizeof(c->roll_q));
 }
 
 static void gait_eval_(const tars_gait_t *p, float t, float up0, float gyro_y, float kp_s, float kd_s, float amp_s, float *q, float *z)
@@ -163,7 +171,10 @@ int tars_ctrl_motion_start(tars_ctrl_t *c, const tars_motion_t *m, float speed)
     if (!m || m->n < 2 || m->dt <= 0.0f || !m->hl || !m->hr || !m->z) return -1;
     if (c->state != TARS_S_STAND && !(c->state >= TARS_S_WALK_F && c->state <= TARS_S_TURN_R)) return -3;     /* falling, getting up, failed, or already performing */
     if (c->motion_req) return -3;
-    c->motion_req_speed = clampf_(speed, 0.3f, 1.0f);
+    /* Floor/crawl & roll motions (|tilt_limit_deg| >= 175) depend on dynamic tip-over impulse;
+     * playing them at reduced speed (e.g. 50%) cuts angular acceleration to 1/4 and can stall upright. */
+    const float min_speed = fabsf(m->tilt_limit_deg) >= 175.0f ? 1.0f : 0.3f;
+    c->motion_req_speed = clampf_(speed, min_speed, 1.0f);
     c->motion_wait = 0.0f;
     c->motion_end = 0;
 #if defined(__GNUC__)
@@ -177,7 +188,52 @@ void tars_ctrl_motion_stop(tars_ctrl_t *c)
 {
     if (c->motion_req) { c->motion_req = NULL; c->motion_end = 2; }
     if (c->state == TARS_S_MOTION) c->motion_abort = 1;
+    if (c->state == TARS_S_ROLL) { c->roll_abort = 1; if (!c->motion_end) c->motion_end = 2; }
 }
+
+static float smooth_(float u)
+{
+    u = clampf_(u, 0.0f, 1.0f);
+    return u * u * (3.0f - 2.0f * u);
+}
+
+static float interp_smooth_(const float *v, int n, float tend, float t)
+{
+    if (t <= 0.0f) return v[0];
+    if (t >= tend) return v[n - 1];
+    const float pos = t / tend * (float)(n - 1);
+    int i = (int)pos;
+    if (i > n - 2) i = n - 2;
+    const float u = smooth_(pos - (float)i);
+    return v[i] + (v[i + 1] - v[i]) * u;
+}
+
+static float interp_lin_(const float *v, int n, float tend, float t)
+{
+    if (t <= 0.0f) return v[0];
+    if (t >= tend) return v[n - 1];
+    const float pos = t / tend * (float)(n - 1);
+    int i = (int)pos;
+    if (i > n - 2) i = n - 2;
+    const float u = pos - (float)i;
+    return v[i] + (v[i + 1] - v[i]) * u;
+}
+
+/* CMA-ES side-lying escape keyframes (calibrated sim: side_r 29/30, side_l 30/30, ~0.9 s).
+ * qu = upper arm, ql = lower arm on the floor, zz = lift [m]. Mirror hl/hr for left vs right side. */
+static const float kSideQu[8] = {-2.2091f,  0.1334f,  1.6780f, -1.1422f,  1.6398f, -1.7794f, -0.9220f,  0.8531f};
+static const float kSideQl[8] = { 2.2199f, -0.5996f, -2.2844f,  2.3431f, -1.2111f,  2.0655f, -1.7777f,  1.6567f};
+static const float kSideZ[8]  = {-0.00523f, 0.01150f, -0.00998f, -0.00005f, 0.00883f, 0.01220f, 0.01243f, -0.00224f};
+
+/* CMA-ES fast forward/backward tip (0 -> 90 deg, calibrated sim: 30/30 in 0.70 s). */
+static const float kTipFwdQ[7]  = {0.0f,  2.2871f, 0.6376f,  0.7179f,  0.1943f, -0.0494f, 0.0f};
+static const float kTipFwdZ[7]  = {0.0f, -0.00614f, 0.01074f, 0.00658f, 0.00885f, 0.01398f, 0.0f};
+static const float kTipBackQ[7] = {0.0f, -0.1481f, 0.3837f, -1.4405f, -0.9280f,  1.1413f, 0.0f};
+static const float kTipBackZ[7] = {0.0f,  0.00558f, 0.00908f, -0.01009f, 0.00536f, 0.01201f, 0.0f};
+
+/* CMA-ES over-head 180-deg roll (front->back: negate kOverBackQ; calibrated sim: 27/30 front, 26/30 back per try). */
+static const float kOverBackQ[9] = {-2.2362f, -2.3576f, 1.9534f, 0.1475f, 1.3785f, 2.3966f, -2.1985f, 2.0865f, 0.0f};
+static const float kOverBackZ[9] = {-0.01068f, 0.01290f, -0.00177f, -0.01300f, 0.00959f, 0.01010f, 0.00587f, -0.01321f, 0.0f};
 
 #define NN_HIP_RANGE  2.4f      /* the network's action 1.0 = 2.4 rad on the hips and 14 mm on the lift (the scales it was trained with) */
 #define NN_LIFT_RANGE 0.014f
@@ -213,8 +269,9 @@ void tars_ctrl_step(tars_ctrl_t *c, const float up[3], const float gyro[3], floa
         c->gy_ok = 0;
     }
 
-    /* ------------------------------------------------ fall detection (all states except the get-up and the show motions, which have their own limits) */
-    if (c->state != TARS_S_GETUP1 && c->state != TARS_S_GETUP_NN && c->state != TARS_S_FALLEN && c->state != TARS_S_FAILED && c->state != TARS_S_MOTION) {
+    /* ------------------------------------------------ fall detection (all states except the get-up, recovery, roll and show motions) */
+    if (c->state != TARS_S_GETUP1 && c->state != TARS_S_GETUP_NN && c->state != TARS_S_FALLEN && c->state != TARS_S_FAILED &&
+        c->state != TARS_S_MOTION && c->state != TARS_S_RECOVER && c->state != TARS_S_ROLL) {
         if (up[2] < c->fall_up_thresh) c->fall_t += dt; else c->fall_t = 0.0f;
         if (c->fall_t >= c->fall_time) {
             c->state = TARS_S_FALLEN;
@@ -244,9 +301,25 @@ void tars_ctrl_step(tars_ctrl_t *c, const float up[3], const float gyro[3], floa
                 c->motion_end = 0;
                 c->motion_q[0] = c->motion_q[1] = c->hc;
                 c->motion_q[2] = c->zc;
-                c->state = TARS_S_MOTION;
                 c->t_state = 0.0f;
                 c->gain = 0.0f;
+                if (fabsf(m->tilt_limit_deg) >= 300.0f) {
+                    /* IMU-closed-loop rolling motion: +360 frontflip, -360 backflip, +1080 pinwheel (3 revs) */
+                    c->roll_dir = m->tilt_limit_deg > 0.0f ? 1 : -1;
+                    c->roll_target_revs = (int)(fabsf(m->tilt_limit_deg) / 360.0f + 0.5f);
+                    if (c->roll_target_revs < 1) c->roll_target_revs = 1;
+                    c->roll_revs = 0;
+                    c->roll_phase = 0;
+                    c->roll_retries = 0;
+                    c->roll_seen_inv = 0;
+                    c->roll_abort = 0;
+                    c->roll_t = 0.0f;
+                    c->roll_q[0] = c->roll_q[1] = c->hc;
+                    c->roll_q[2] = c->zc;
+                    c->state = TARS_S_ROLL;
+                } else {
+                    c->state = TARS_S_MOTION;
+                }
                 ql = qr = c->hc; zt = c->zc;          /* the first step of the motion keeps the pose of the stand */
                 out_q[0] = ql; out_q[1] = qr; *out_z = zt;
                 return;
@@ -326,27 +399,40 @@ void tars_ctrl_step(tars_ctrl_t *c, const float up[3], const float gyro[3], floa
         ql = qr = c->hc; zt = c->zc;
         if (wnorm < 0.3f) c->still_t += dt; else c->still_t = 0.0f;
         if (c->still_t >= c->still_time) {
-            if (fabsf(up[1]) > 0.8f || up[2] > 0.5f) {         /* on its side / not actually fallen */
-                c->state = up[2] > 0.5f ? TARS_S_STAND : TARS_S_FAILED;
+            if (up[2] > 0.5f) {
+                c->state = TARS_S_STAND;
+            } else if (c->attempts >= c->max_attempts) {
+                c->state = TARS_S_FAILED;
+            } else if (fabsf(up[1]) > 0.8f || up[2] < -0.5f) {
+                /* Side-lying (|up[1]| > 0.8) or upside-down (up[2] < -0.5): escape onto front/back, then GETUP_NN stands up. */
+                c->recover_kind = fabsf(up[1]) > 0.8f ? (up[1] > 0.0f ? 1 : -1) : 2;
+                c->recover_ok_t = 0.0f;
+                c->recover_q[0] = c->recover_q[1] = c->hc;
+                c->recover_q[2] = c->zc;
+                c->state = TARS_S_RECOVER;
+                c->t_state = 0.0f;
+                c->still_t = 0.0f;
+                c->stable_t = 0.0f;
+                c->attempts++;
             } else {
-                if (c->attempts >= c->max_attempts) {
-                    c->state = TARS_S_FAILED;
-                } else {
-                    c->getup_sign = up[0] > 0.0f ? 1 : -1;      /* front face up => lying on the back (re-evaluated for every attempt) */
-                    const int use_nn = c->getup_nn_fn && (c->getup_nn_mode == 2 || (c->getup_nn_mode == 1 && (c->attempts % 2) == 0));
-                    c->state = use_nn ? TARS_S_GETUP_NN : TARS_S_GETUP1;
-                    if (use_nn) {                                /* the network starts from where the relaxed arms are */
-                        c->nn_q[0] = c->nn_q[1] = c->hc;
-                        c->nn_q[2] = c->zc;
-                        c->nn_a[0] = c->nn_a[1] = c->hc / NN_HIP_RANGE;
-                        c->nn_a[2] = c->zc / NN_LIFT_RANGE;
-                        c->nn_acc = 0.1f;                        /* decide at once */
-                        c->nn_have_pf = 0;
-                    }
-                    c->t_state = 0.0f;
-                    c->stable_t = 0.0f;
-                    c->attempts++;
+                if (c->recover_kind != 0) {                  /* just escaped side-lying / upside-down onto front/back: give GETUP_NN a fresh counter */
+                    c->recover_kind = 0;
+                    c->attempts = 0;
                 }
+                c->getup_sign = up[0] > 0.0f ? 1 : -1;      /* front face up => lying on the back (re-evaluated for every attempt) */
+                const int use_nn = c->getup_nn_fn && (c->getup_nn_mode == 2 || (c->getup_nn_mode == 1 && (c->attempts % 2) == 0));
+                c->state = use_nn ? TARS_S_GETUP_NN : TARS_S_GETUP1;
+                if (use_nn) {                                /* the network starts from where the relaxed arms are */
+                    c->nn_q[0] = c->nn_q[1] = c->hc;
+                    c->nn_q[2] = c->zc;
+                    c->nn_a[0] = c->nn_a[1] = c->hc / NN_HIP_RANGE;
+                    c->nn_a[2] = c->zc / NN_LIFT_RANGE;
+                    c->nn_acc = 0.1f;                        /* decide at once */
+                    c->nn_have_pf = 0;
+                }
+                c->t_state = 0.0f;
+                c->stable_t = 0.0f;
+                c->attempts++;
             }
         }
         break;
@@ -403,9 +489,9 @@ void tars_ctrl_step(tars_ctrl_t *c, const float up[3], const float gyro[3], floa
         ql = c->nn_q[0]; qr = c->nn_q[1]; zt = c->nn_q[2];
         c->hc = 0.5f * (ql + qr);                                /* the shared commands follow, so that STAND / FALLEN continue from here */
         c->zc = zt;
-        /* upright, still and the arms at the nominal pose for a second = done (the same test as in the training) */
-        if (up[2] > 0.97f && wnorm < 0.6f && fabsf(ql) < 0.35f && fabsf(qr) < 0.35f && fabsf(zt) < 0.012f) c->stable_t += dt; else c->stable_t = 0.0f;
-        if (c->stable_t >= 1.0f) {
+        /* upright, still and the arms at the nominal pose for 0.5 s = done (relaxed from 1.0 s / 0.6 rad/s to avoid stalling on real-robot arm-retraction chatter) */
+        if (up[2] > 0.96f && wnorm < 0.9f && fabsf(ql) < 0.35f && fabsf(qr) < 0.35f && fabsf(zt) < 0.012f) c->stable_t += dt; else c->stable_t = 0.0f;
+        if (c->stable_t >= 0.5f) {
             c->state = TARS_S_STAND; c->t_state = 0.0f; c->gain = 0.0f; c->fall_t = 0.0f;
         } else if (c->t_state > c->nn_timeout) {                 /* not standing in time: relax, wait until still, retry (the next attempt may use the keyframes) */
             c->state = TARS_S_FALLEN; c->t_state = 0.0f; c->still_t = 0.0f; c->stable_t = 0.0f;
@@ -415,11 +501,12 @@ void tars_ctrl_step(tars_ctrl_t *c, const float up[3], const float gyro[3], floa
 
     case TARS_S_MOTION: {
         const tars_motion_t *m = c->motion;
-        /* the torso tilting far beyond what the motion needs: the robot is falling - end it as a fall (FALLEN waits until it is still and gets up) */
-        if (up[2] < cosf(m->tilt_limit_deg * 0.017453292f)) c->motion_tilt_t += dt; else c->motion_tilt_t = 0.0f;
+        const int floor_motion = m->tilt_limit_deg >= 175.0f;
+        /* the torso tilting far beyond what the motion needs: the robot is falling - end it as a fall (disabled for floor/crawl motions where tilt_limit_deg >= 175) */
+        if (!floor_motion && up[2] < cosf(m->tilt_limit_deg * 0.017453292f)) c->motion_tilt_t += dt; else c->motion_tilt_t = 0.0f;
         /* the legs stand on the floor while the lift is extended: then the torso pitch follows the hips.  A pitch far from the hips' angle means the whole robot is rocking over
          * its toes - end the motion as a fall before it goes further (real robot, normal runs: |pitch - hip| <= 14 deg; the full-speed sneeze that tipped it over: 63 deg) */
-        if (c->motion_phase == 0 && c->motion_q[2] < -0.006f) {
+        if (!floor_motion && c->motion_phase == 0 && c->motion_q[2] < -0.006f) {
             const float pitch = asinf(clampf_(-up[0], -1.0f, 1.0f));                 /* + = nose down */
             if (fabsf(pitch - 0.5f * (c->motion_q[0] + c->motion_q[1])) > 0.52f) c->motion_leg_t += dt; else c->motion_leg_t = 0.0f;     /* 30 deg */
         } else {
@@ -463,6 +550,207 @@ void tars_ctrl_step(tars_ctrl_t *c, const float up[3], const float gyro[3], floa
         ql = c->motion_q[0]; qr = c->motion_q[1]; zt = c->motion_q[2];
         c->hc = 0.5f * (ql + qr);                                /* the shared commands follow, so that STAND / FALLEN continue from here */
         c->zc = zt;
+        break;
+    }
+
+    case TARS_S_RECOVER: {
+        /* Side-lying (recover_kind = +-1) or upside-down (recover_kind = 2) self-recovery onto front/back -> FALLEN -> GETUP_NN */
+        float tl = 0.0f, tr = 0.0f, tz = 0.0f;
+        int clear = 0;
+        float tmax = 2.4f;
+        if (c->recover_kind == 2) {
+            /* Upside-down (up[2] < -0.5): retract arms away from floor (z=-0.014) and whip hips to tip cleanly onto front/back */
+            tmax = 1.35f;
+            if (c->t_state < 0.30f) { tl = tr = 0.0f; tz = -0.014f; }
+            else if (c->t_state < 0.65f) { tl = tr = 2.2f; tz = -0.014f; }
+            else if (c->t_state < 1.00f) { tl = tr = -2.2f; tz = -0.014f; }
+            else { tl = tr = 0.0f; tz = 0.0f; }
+            clear = (up[2] > -0.35f && fabsf(up[0]) > 0.65f) || (up[2] > 0.5f);
+        } else {
+            /* Side-lying: CMA-ES 8-keyframe escape over 2.4 s; +1 = right arm on floor (left=upper), -1 = left arm on floor (right=upper) */
+            tmax = 2.4f;
+            const float qu = interp_lin_(kSideQu, 8, 2.4f, c->t_state);
+            const float ql_ = interp_lin_(kSideQl, 8, 2.4f, c->t_state);
+            tz = interp_lin_(kSideZ, 8, 2.4f, c->t_state);
+            if (c->recover_kind > 0) { tl = qu; tr = ql_; } else { tl = ql_; tr = qu; }
+            clear = (fabsf(up[1]) < 0.40f);
+        }
+        c->recover_q[0] = slew_(c->recover_q[0], tl, c->nn_hip_rate, dt);
+        c->recover_q[1] = slew_(c->recover_q[1], tr, c->nn_hip_rate, dt);
+        c->recover_q[2] = slew_(c->recover_q[2], tz, c->nn_lift_rate, dt);
+        ql = c->recover_q[0]; qr = c->recover_q[1]; zt = c->recover_q[2];
+        c->hc = 0.5f * (ql + qr);
+        c->zc = zt;
+        if (clear) c->recover_ok_t += dt; else c->recover_ok_t = 0.0f;
+        if (c->recover_ok_t >= 0.15f) {
+            /* Escaped stuck posture: reset attempts so GETUP_NN gets full attempts from front/back (or STAND directly if upright). */
+            c->attempts = 0;
+            c->state = TARS_S_FALLEN;
+            c->t_state = 0.0f;
+            c->still_t = 0.0f;
+            c->stable_t = 0.0f;
+        } else if (c->t_state >= tmax) {
+            /* Timed out without clearing: keep attempts incremented so wedged robot still gives up cleanly after max_attempts. */
+            c->state = TARS_S_FALLEN;
+            c->t_state = 0.0f;
+            c->still_t = 0.0f;
+            c->stable_t = 0.0f;
+        }
+        break;
+    }
+
+    case TARS_S_ROLL: {
+        /* IMU-closed-loop rolling motions (frontflip +1 rev, backflip -1 rev, pinwheel +3 revs):
+         *   phase 0 (TIP):       tip from STAND onto starting face (-dir * up[0] > 0.85)
+         *   phase 1 (OVERHEAD):  vault 180 deg over head onto opposite face (+dir * up[0] > 0.68)
+         *   phase 2 (LAUNCH):    (pinwheel intermediate revs) run GETUP_NN directly until flipped near upright with forward momentum
+         *   phase 3 (UD_PUSH):   if balanced upside-down after overhead, tip onto opposite face
+         *   phase 4 (RELAX):     brief 0.45 s relax before retrying overhead
+         *   phase 5 (COAST):     momentum carry-through from vertical onto starting face of next pinwheel rev */
+        const float dir = (float)c->roll_dir;
+        int done = 0;
+        if (!c->roll_abort && (fabsf(cmd_vx) >= c->cmd_deadband || fabsf(cmd_vyaw) >= c->cmd_deadband)) {
+            c->roll_abort = 1;
+            c->motion_end = 3;
+        }
+        if (c->roll_abort || c->t_state > 6.0f + 5.5f * (float)c->roll_target_revs) {
+            if (!c->motion_end) c->motion_end = 1;
+            done = 1;
+        }
+        c->roll_t += dt;
+        if (!done) {
+            if (c->roll_phase == 0) {
+                const float qd = c->roll_dir > 0 ? interp_smooth_(kTipFwdQ, 7, 0.7038f, c->roll_t)
+                                                 : interp_smooth_(kTipBackQ, 7, 0.7038f, c->roll_t);
+                const float zd = c->roll_dir > 0 ? interp_smooth_(kTipFwdZ, 7, 0.7038f, c->roll_t)
+                                                 : interp_smooth_(kTipBackZ, 7, 0.7038f, c->roll_t);
+                c->roll_q[0] = slew_(c->roll_q[0], qd, c->nn_hip_rate, dt);
+                c->roll_q[1] = slew_(c->roll_q[1], qd, c->nn_hip_rate, dt);
+                c->roll_q[2] = slew_(c->roll_q[2], zd, c->nn_lift_rate, dt);
+                if (c->roll_t >= 0.72f && -dir * up[0] > 0.85f && fabsf(up[2]) < 0.30f) {
+                    c->roll_phase = 1; c->roll_t = 0.0f; c->roll_seen_inv = 0; c->roll_retries = 0;
+                } else if (c->roll_t > 1.50f) {
+                    c->roll_t = 0.0f; c->roll_retries++;
+                    if (c->roll_retries > 2) { c->motion_end = 1; done = 1; }
+                }
+            } else if (c->roll_phase == 1) {
+                const float qd = -dir * interp_smooth_(kOverBackQ, 9, 2.1394f, c->roll_t);
+                const float zd = interp_smooth_(kOverBackZ, 9, 2.1394f, c->roll_t);
+                c->roll_q[0] = slew_(c->roll_q[0], qd, c->nn_hip_rate, dt);
+                c->roll_q[1] = slew_(c->roll_q[1], qd, c->nn_hip_rate, dt);
+                c->roll_q[2] = slew_(c->roll_q[2], zd, c->nn_lift_rate, dt);
+                if (up[2] < -0.55f) c->roll_seen_inv = 1;
+                if (c->roll_seen_inv && dir * up[0] > 0.68f && fabsf(up[2]) < 0.50f) {
+                    if (c->roll_revs + 1 >= c->roll_target_revs || !c->getup_nn_fn) {
+                        /* Final revolution: hand off cleanly to FALLEN -> GETUP_NN -> STAND to finish 270 -> 360 deg! */
+                        c->roll_revs++;
+                        c->motion_end = 1;
+                        done = 1;
+                    } else {
+                        /* Intermediate pinwheel revolution: briefly relax arms to (0,0,0) (phase 6) then run GETUP_NN! */
+                        c->roll_phase = 6; c->roll_t = 0.0f;
+                    }
+                } else if (c->roll_seen_inv && up[2] > 0.82f) {
+                    /* Vaulted all the way upright in one move! */
+                    c->roll_revs++;
+                    if (c->roll_revs >= c->roll_target_revs) { c->motion_end = 1; done = 1; }
+                    else { c->roll_phase = 0; c->roll_t = 0.0f; c->roll_retries = 0; }
+                } else if (c->roll_t > 2.45f) {
+                    if (up[2] < -0.55f) {
+                        c->roll_phase = 3; c->roll_t = 0.0f;
+                    } else if (c->roll_retries < 3) {
+                        c->roll_retries++; c->roll_phase = 4; c->roll_t = 0.0f;
+                    } else {
+                        c->motion_end = 1; done = 1;
+                    }
+                }
+            } else if (c->roll_phase == 3) {
+                float qd = 0.0f, zd = 0.0f;
+                if (c->roll_t < 0.25f) { qd = 0.0f; zd = -0.014f; }
+                else if (c->roll_t < 0.55f) { qd = -dir * 2.2f; zd = -0.014f; }
+                else if (c->roll_t < 0.90f) { qd = dir * 2.2f; zd = -0.014f; }
+                c->roll_q[0] = slew_(c->roll_q[0], qd, c->nn_hip_rate, dt);
+                c->roll_q[1] = slew_(c->roll_q[1], qd, c->nn_hip_rate, dt);
+                c->roll_q[2] = slew_(c->roll_q[2], zd, c->nn_lift_rate, dt);
+                if (dir * up[0] > 0.68f) {
+                    if (c->roll_revs + 1 >= c->roll_target_revs || !c->getup_nn_fn) {
+                        c->roll_revs++; c->motion_end = 1; done = 1;
+                    } else {
+                        c->roll_phase = 6; c->roll_t = 0.0f;
+                    }
+                } else if (c->roll_t > 1.30f) {
+                    c->roll_retries++; c->roll_phase = 4; c->roll_t = 0.0f;
+                    if (c->roll_retries > 2) { c->motion_end = 1; done = 1; }
+                }
+            } else if (c->roll_phase == 6) {
+                /* Brief settle to (0,0,0) before launching GETUP_NN for intermediate pinwheel revolutions */
+                c->roll_q[0] = slew_(c->roll_q[0], 0.0f, c->nn_hip_rate, dt);
+                c->roll_q[1] = slew_(c->roll_q[1], 0.0f, c->nn_hip_rate, dt);
+                c->roll_q[2] = slew_(c->roll_q[2], 0.0f, c->nn_lift_rate, dt);
+                if (c->roll_t >= 0.40f && fabsf(c->roll_q[0]) < 0.05f && wnorm < 0.6f) {
+                    c->nn_q[0] = c->roll_q[0]; c->nn_q[1] = c->roll_q[1]; c->nn_q[2] = c->roll_q[2];
+                    c->nn_a[0] = c->nn_q[0] / NN_HIP_RANGE; c->nn_a[1] = c->nn_q[1] / NN_HIP_RANGE; c->nn_a[2] = c->nn_q[2] / NN_LIFT_RANGE;
+                    c->nn_acc = 0.1f; c->nn_have_pf = 0;
+                    c->roll_phase = 2; c->roll_t = 0.0f;
+                } else if (c->roll_t > 1.0f) {
+                    c->nn_q[0] = c->roll_q[0]; c->nn_q[1] = c->roll_q[1]; c->nn_q[2] = c->roll_q[2];
+                    c->nn_a[0] = c->nn_q[0] / NN_HIP_RANGE; c->nn_a[1] = c->nn_q[1] / NN_HIP_RANGE; c->nn_a[2] = c->nn_q[2] / NN_LIFT_RANGE;
+                    c->nn_acc = 0.1f; c->nn_have_pf = 0;
+                    c->roll_phase = 2; c->roll_t = 0.0f;
+                }
+            } else if (c->roll_phase == 4) {
+                c->roll_q[0] = slew_(c->roll_q[0], 0.0f, c->nn_hip_rate, dt);
+                c->roll_q[1] = slew_(c->roll_q[1], 0.0f, c->nn_hip_rate, dt);
+                c->roll_q[2] = slew_(c->roll_q[2], 0.0f, c->nn_lift_rate, dt);
+                if (c->roll_t >= 0.50f && wnorm < 1.2f) { c->roll_phase = 1; c->roll_t = 0.0f; c->roll_seen_inv = 0; }
+                else if (c->roll_t >= 1.20f) { c->roll_phase = 1; c->roll_t = 0.0f; c->roll_seen_inv = 0; }
+            } else if (c->roll_phase == 2) {
+                /* Direct GETUP_NN flip-up for intermediate pinwheel revolutions: wait until actually upright (up[2]>0.95 & arms near 0), then immediately launch next rev! */
+                float frame[12];
+                c->nn_acc += dt;
+                if (!c->nn_have_pf && c->nn_acc >= 0.08f) {
+                    nn_frame_(c, up, gyro, c->nn_pf);
+                    c->nn_have_pf = 1;
+                }
+                if (c->nn_acc >= 0.1f) {
+                    float obs[28], act[3];
+                    nn_frame_(c, up, gyro, frame);
+                    obs[0] = fminf(c->roll_t / 10.0f, 1.5f);
+                    obs[1] = obs[2] = obs[3] = 0.0f;
+                    memcpy(&obs[4], frame, sizeof(frame));
+                    memcpy(&obs[16], c->nn_have_pf ? c->nn_pf : frame, sizeof(frame));
+                    c->getup_nn_fn(c->getup_nn_ctx, obs, act);
+                    for (int i = 0; i < 3; i++) c->nn_a[i] = clampf_(act[i], -1.0f, 1.0f);
+                    c->nn_acc -= 0.1f;
+                    c->nn_have_pf = 0;
+                }
+                c->nn_q[0] = slew_(c->nn_q[0], c->nn_a[0] * NN_HIP_RANGE, c->nn_hip_rate, dt);
+                c->nn_q[1] = slew_(c->nn_q[1], c->nn_a[1] * NN_HIP_RANGE, c->nn_hip_rate, dt);
+                c->nn_q[2] = slew_(c->nn_q[2], c->nn_a[2] * NN_LIFT_RANGE, c->nn_lift_rate, dt);
+                c->roll_q[0] = c->nn_q[0]; c->roll_q[1] = c->nn_q[1]; c->roll_q[2] = c->nn_q[2];
+                if (c->roll_t > 0.50f && up[2] > 0.96f && fabsf(c->nn_q[0]) < 0.18f && fabsf(c->nn_q[1]) < 0.18f && wnorm < 1.0f) {
+                    c->roll_revs++;
+                    c->roll_phase = 0; c->roll_t = 0.0f; c->roll_retries = 0;
+                } else if (c->roll_t > 5.5f) {
+                    c->motion_end = 1; done = 1;
+                }
+            } else if (c->roll_phase == 5) {
+                c->roll_phase = 0; c->roll_t = 0.0f; c->roll_retries = 0;
+            }
+        }
+        ql = c->roll_q[0]; qr = c->roll_q[1]; zt = c->roll_q[2];
+        c->hc = 0.5f * (ql + qr);
+        c->zc = zt;
+        if (done) {
+            c->motion = NULL;
+            c->state = up[2] > 0.85f ? TARS_S_STAND : TARS_S_FALLEN;
+            c->t_state = 0.0f;
+            c->still_t = 0.0f;
+            c->stable_t = 0.0f;
+            c->fall_t = 0.0f;
+            c->attempts = 0;
+            c->gain = 0.0f;
+        }
         break;
     }
 

@@ -59,11 +59,11 @@ def run_motion(name, speed=1.0, seed=0, randomize=True, t_req=1.0, stop_at=None,
         if st != last:
             states.append((round(t, 2), fun_ctl.STATE_NAMES[st]))
             last = st
-        if st == ST['MOTION']:
+        if st in (ST['MOTION'], ST['ROLL']):
             t_start = t_start if t_start is not None else t
             p = pitch(env)
             p_min, p_max = min(p_min, p), max(p_max, p)
-        if t_start is not None and st == ST['STAND'] and t_end is None:
+        if t_start is not None and st == ST['STAND'] and r.upright() and t_end is None:
             t_end = t
         if t_end is not None and t > t_end + 1.0 and (cmd_at is None or t > cmd_at + 3.0):
             break
@@ -78,14 +78,21 @@ def cmd_check(n):
     print('%-9s %5s %5s %8s %8s %12s %7s' % ('motion', 'speed', 'ok', 'duration', 'expected', 'pitch range', 'max tilt'))
     bad = 0
     for nm in motion_names():
-        for sp in (1.0, 0.5):
+        lim = fun_ctl.get_ctl().motion_tilt_limit(nm)
+        is_acro = abs(lim) >= 175.0
+        speeds = (1.0,) if is_acro else (1.0, 0.5)
+        for sp in speeds:
             oks, durs, pmin, pmax, tilts = 0, [], [], [], []
             exp = None
             for seed in range(n):
-                c = run_motion(nm, sp, seed=100 + seed)
+                c = run_motion(nm, sp, seed=100 + seed, T_extra=18.0 if is_acro else 6.0)
                 exp = c['length']
-                good = (c['asked'] == 0 and c['seq'] == ['STAND', 'MOTION', 'STAND'] and c['end'] == 1 and c['upright'] and c['falls'] == 0
-                        and c['duration'] is not None and abs(c['duration'] - c['length']) < 0.5)
+                if is_acro:
+                    good = (c['asked'] == 0 and c['end'] == 1 and c['upright'] and c['seq'][-1] == 'STAND'
+                            and (('ROLL' in c['seq']) if abs(lim) >= 300.0 else ('MOTION' in c['seq'])))
+                else:
+                    good = (c['asked'] == 0 and c['seq'] == ['STAND', 'MOTION', 'STAND'] and c['end'] == 1 and c['upright'] and c['falls'] == 0
+                            and c['duration'] is not None and abs(c['duration'] - c['length']) < 0.5)
                 oks += good
                 if c['duration'] is not None:
                     durs.append(c['duration'])

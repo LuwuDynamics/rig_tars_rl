@@ -425,6 +425,19 @@ void tars_rl_start_after_calibration(void)
     enable_mode(true, false, auto_mode == 2);
 }
 
+void tars_rl_reset_ctrl(void)
+{
+    tars_ctrl_reset(&s_ctrl);
+    s_last_state = TARS_S_STAND;
+    s_last_motion_end = 0;
+    s_last_step_us = 0;
+    if (s_face_cb && s_face_shown) {
+        s_face_cb(s_face_ctx, "neutral");
+        s_face_shown = false;
+    }
+    RLOG("servo torque enabled: supervisor reset to STAND");
+}
+
 void tars_rl_update(float vx_counts, float vyaw_counts)
 {
     const int64_t now = esp_timer_get_time();
@@ -750,10 +763,15 @@ int tars_rl_motion(int idx, int speed_pct)
 {
     if (idx < 0 || idx >= TARS_MOTION_COUNT || speed_pct < 30 || speed_pct > 100) return -1;
     if (!s_enabled || !s_cmd_enabled) return -2;
-    const int r = tars_ctrl_motion_start(&s_ctrl, &tars_motions[idx], 0.01f * (float)speed_pct);
+    const int eff_pct = fabsf(tars_motions[idx].tilt_limit_deg) >= 175.0f ? 100 : speed_pct;
+    const int r = tars_ctrl_motion_start(&s_ctrl, &tars_motions[idx], 0.01f * (float)eff_pct);
     if (r == 0) {
-        RLOG("motion %s requested, speed %d%% (starts when the robot stands still and upright)", tars_motions[idx].name, speed_pct);
-        hist_push(5, -1, idx, s_up, speed_pct);
+        if (eff_pct != speed_pct) {
+            RLOG("motion %s requested, speed %d%% (clamped from %d%% for dynamic tip-over)", tars_motions[idx].name, eff_pct, speed_pct);
+        } else {
+            RLOG("motion %s requested, speed %d%% (starts when the robot stands still and upright)", tars_motions[idx].name, eff_pct);
+        }
+        hist_push(5, -1, idx, s_up, eff_pct);
     }
     return r;
 }
@@ -763,6 +781,12 @@ const char *tars_rl_motion_face(int idx) { return idx >= 0 && idx < TARS_MOTION_
 int tars_rl_motion_ms(int idx, int speed_pct)
 {
     if (idx < 0 || idx >= TARS_MOTION_COUNT || speed_pct < 30 || speed_pct > 100) return 0;
+    const float lim = fabsf(tars_motions[idx].tilt_limit_deg);
+    if (lim >= 300.0f) {
+        const int revs = (int)(lim / 360.0f + 0.5f);
+        return 3000 + 3500 * (revs > 0 ? revs : 1);
+    }
+    if (lim >= 175.0f) speed_pct = 100;
     return (int)lroundf((float)(tars_motions[idx].n - 1) * tars_motions[idx].dt * 1000.0f * 100.0f / (float)speed_pct);
 }
 

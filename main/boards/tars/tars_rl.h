@@ -22,6 +22,7 @@ bool tars_rl_owns_imu(void);                      /* learned mode OR the logger 
 void tars_rl_imu_stream(bool on);                 /* logger: start/stop the 100 Hz IMU task + attitude filter without learned mode */
 void tars_rl_set_mode(bool enable, bool dry_run); /* dry_run: compute + log, do NOT move the servos */
 void tars_rl_start_after_calibration(void);       /* after both calibrations are saved, apply the configured autostart mode */
+void tars_rl_reset_ctrl(void);                    /* reset supervisor state to STAND without touching IMU filter or mode (called from robot_task on torque re-enable) */
 void tars_rl_update(float vx_counts, float vyaw_counts);   /* called from tars_gait_update() on every robot_task tick (2 ms); runs the controller at its own rate (500 Hz default) */
 
 /* IMU axis calibration (accel frame -> robot frame).  step 0: hold upright & still;  step 1: tilt NOSE DOWN ~30 deg & still. */

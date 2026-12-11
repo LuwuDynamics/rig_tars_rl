@@ -72,7 +72,9 @@ void Reset() {
     gait_t0_us = 0;
     gait_until_us = 0;
     float zero[MOTOR_NUM] = {0, 0, 0};
-    WritePos(zero);
+    if (tars_servo_torque_enabled() && calibrate_mode == 0) {
+        WritePos(zero);
+    }
 }
 
 void tars_set_vx(int speed) {

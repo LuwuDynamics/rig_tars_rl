@@ -35,7 +35,7 @@ MOTION_NAMES = []                                            # the names in the 
 
 class CController:
     NAMES = ['q0', 'a1', 'b1', 'a2', 'b2', 'z0', 'c1', 'd1', 'c2', 'd2', 'f', 'kp_h', 'kd_h', 'kp_z', 'kd_z']
-    STATES = ['STAND', 'WALK_F', 'WALK_B', 'TURN_L', 'TURN_R', 'FALLEN', 'GETUP1', 'GETUP2A', 'GETUP2B', 'GETUP2C', 'FAILED', 'GETUP_NN', 'MOTION']
+    STATES = ['STAND', 'WALK_F', 'WALK_B', 'TURN_L', 'TURN_R', 'FALLEN', 'GETUP1', 'GETUP2A', 'GETUP2B', 'GETUP2C', 'FAILED', 'GETUP_NN', 'MOTION', 'RECOVER', 'ROLL']
 
     def __init__(self, gaits, getup):
         """gaits: {'F': dict|None, 'B':..., 'T':...} (parameter dicts)   getup: (x[2K], K, tend, rate)"""

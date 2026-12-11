@@ -584,7 +584,7 @@ static void print_watch(int64_t now)
         if (i < 2) ln_s(&l, ",");
     }
     if (S.imu.state >= 0) {                                /* learned mode on: supervisor state (keep in sync with tars_state_t in tars_ctrl.h) */
-        static const char *const kState[] = {"STAND", "WALK_F", "WALK_B", "TURN_L", "TURN_R", "FALLEN", "GETUP1", "GETUP2A", "GETUP2B", "GETUP2C", "FAILED", "GETUP_NN", "MOTION"};
+        static const char *const kState[] = {"STAND", "WALK_F", "WALK_B", "TURN_L", "TURN_R", "FALLEN", "GETUP1", "GETUP2A", "GETUP2B", "GETUP2C", "FAILED", "GETUP_NN", "MOTION", "RECOVER", "ROLL"};
         ln_s(&l, " st=");
         ln_s(&l, S.imu.state < (int)(sizeof kState / sizeof kState[0]) ? kState[S.imu.state] : "?");
     }

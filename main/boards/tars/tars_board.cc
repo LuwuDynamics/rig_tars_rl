@@ -573,6 +573,9 @@ private:
                 Property("time", kPropertyTypeInteger, 0, 10000),
             }),
             [this](const PropertyList& properties) -> ReturnValue {
+                if (!tars_servo_torque_enabled()) {
+                    return std::string("现在走不了：全舵机已卸力，请先调用 self.tars.servo_enable 使能舵机");
+                }
                 int speed = properties["speed"].value<int>();
                 int time = properties["time"].value<int>();
                 ESP_LOGI(TAG, "MCP forward speed=%d time=%d", speed, time);
@@ -589,6 +592,9 @@ private:
                 Property("time", kPropertyTypeInteger, 0, 10000),
             }),
             [this](const PropertyList& properties) -> ReturnValue {
+                if (!tars_servo_torque_enabled()) {
+                    return std::string("现在转不了：全舵机已卸力，请先调用 self.tars.servo_enable 使能舵机");
+                }
                 int speed = properties["speed"].value<int>();
                 int time = properties["time"].value<int>();
                 ESP_LOGI(TAG, "MCP turn speed=%d time=%d", speed, time);
@@ -597,13 +603,15 @@ private:
             });
 
         mcp_server.AddTool("self.tars.motion",
-            "TARS 站在原地表演一个动作、做一个手势或舞蹈，或者用身体表达一种情绪，做完自己回到站姿，约 5~12 秒。name 取值——"
+            "TARS 表演一个动作、手势舞蹈、趴地爬行/翻滚特技，或用身体表达情绪，做完自己回到站姿，约 5~14 秒。name 取值——"
             "动作：nod=点头，bow=鞠躬(行礼/拜年/道谢)，headbang=甩头(摇头晃脑/摇滚)；"
-            "手势和舞蹈（会先把两条臂收起来，再自由挥动）：wave=招手(打招呼/挥手/说你好/再见)，cheer=欢呼(万岁/庆祝)，windmill=风车(转手臂)，"
+            "手势和舞蹈（收臂后自由挥动）：wave=招手(打招呼/挥手/你好/再见)，cheer=欢呼(万岁/庆祝)，windmill=风车(转手臂)，"
             "robotdance=机器人舞(跳舞)，swim=游泳，twist=扭一扭；"
+            "趴爬和翻滚特技（做完会自动站起来）：crawl_alt=匍匐爬行(双腿交替趴着走)，crawl_sync=海豹撑爬(双腿同步趴爬)，"
+            "pinwheel=风火轮疾走(连续前滚翻奔跑)，frontflip=前滚翻，backflip=后滚翻；"
             "情绪：happy=开心，sad=难过/伤心，angry=生气，scared=害怕，surprised=惊讶，shy=害羞，curious=好奇，sleepy=犯困/打哈欠，"
             "proud=得意/骄傲，laugh=大笑，loving=撒娇/喜爱，impatient=不耐烦；stop=立刻停下并站好。speed 为播放速度百分比(30-100，默认 100)，想慢一点就调小。"
-            "适用于用户说'点头''鞠个躬''招招手''打个招呼''欢呼一下''跳个舞''开心一下''难过一个''生气了''装害怕''打个哈欠''表演个得意的样子''你现在什么心情'等。"
+            "适用于用户说'点头''鞠个躬''招招手''跳个舞''趴着爬''匍匐前进''海豹爬''风火轮''前滚翻''后滚翻''开心一下'等。"
             "正在走路时会先停下再做；摔倒或正在爬起时做不了；需要学习型行为模式已开启(默认开机约 4 秒后自动开启)。动作开始后立即返回，不用等它做完。",
             PropertyList({
                 Property("name", kPropertyTypeString),
@@ -620,6 +628,10 @@ private:
                     {"开心", "happy"}, {"高兴", "happy"}, {"难过", "sad"}, {"伤心", "sad"}, {"生气", "angry"}, {"愤怒", "angry"}, {"害怕", "scared"}, {"恐惧", "scared"},
                     {"惊讶", "surprised"}, {"吃惊", "surprised"}, {"害羞", "shy"}, {"好奇", "curious"}, {"犯困", "sleepy"}, {"困", "sleepy"}, {"打哈欠", "sleepy"}, {"哈欠", "sleepy"},
                     {"得意", "proud"}, {"骄傲", "proud"}, {"大笑", "laugh"}, {"笑", "laugh"}, {"撒娇", "loving"}, {"喜爱", "loving"}, {"不耐烦", "impatient"},
+                    {"匍匐爬行", "crawl_alt"}, {"匍匐前进", "crawl_alt"}, {"交替爬", "crawl_alt"}, {"趴着走", "crawl_alt"}, {"趴着爬", "crawl_alt"},
+                    {"海豹爬", "crawl_sync"}, {"海豹撑爬", "crawl_sync"}, {"同步爬", "crawl_sync"},
+                    {"风火轮", "pinwheel"}, {"风火轮疾走", "pinwheel"}, {"翻滚疾走", "pinwheel"}, {"连续翻滚", "pinwheel"},
+                    {"前滚翻", "frontflip"}, {"前翻", "frontflip"}, {"后滚翻", "backflip"}, {"后翻", "backflip"},
                     {"停", "stop"}, {"停止", "stop"}};
                 for (const auto& a : kAlias) {
                     if (name == a.alias) {
@@ -635,8 +647,12 @@ private:
                 const int idx = tars_rl_motion_find(name.c_str());
                 if (idx < 0) {
                     return std::string("没有这个动作：") + name + "。可以做：nod(点头)、bow(鞠躬)、headbang(甩头)，手势 wave(招手)、cheer(欢呼)、windmill(风车)、robotdance(机器人舞)、"
-                           "swim(游泳)、twist(扭一扭)，情绪 happy(开心)、sad(难过)、angry(生气)、scared(害怕)、surprised(惊讶)、shy(害羞)、curious(好奇)、"
+                           "swim(游泳)、twist(扭一扭)，趴爬翻滚 crawl_alt(匍匐爬行)、crawl_sync(海豹撑爬)、pinwheel(风火轮疾走)、frontflip(前滚翻)、backflip(后滚翻)，"
+                           "情绪 happy(开心)、sad(难过)、angry(生气)、scared(害怕)、surprised(惊讶)、shy(害羞)、curious(好奇)、"
                            "sleepy(犯困)、proud(得意)、laugh(大笑)、loving(撒娇)、impatient(不耐烦)";
+                }
+                if (!tars_servo_torque_enabled()) {
+                    return std::string("现在做不了：全舵机已卸力，请先调用 self.tars.servo_enable 使能舵机");
                 }
                 if (!tars_rl_active()) {
                     return std::string("现在做不了：学习型行为模式没有开启（开机约 4 秒后会自动开启，需要已经标定过 IMU）");
@@ -651,6 +667,33 @@ private:
                     return std::string("现在做不了：机器人没有站稳（正在摔倒、爬起或做别的动作），等它站好再试");
                 }
                 return std::string("现在做不了这个动作：学习型行为模式没有开启，或者不接受动作命令");
+            });
+
+        mcp_server.AddTool("self.tars.servo_disable",
+            "全舵机卸力（关闭全部舵机力矩）。调用后所有舵机立即断力变软、暂停走路/表演动作/自动平衡与自救起立，"
+            "方便手动摆姿、拿取或让舵机休息降温；不会清除零位或 IMU 标定。恢复支撑请调用 self.tars.servo_enable。"
+            "适用于用户说'全舵机卸力''舵机卸力''卸力''放松舵机''松开腿''关闭力矩'等。",
+            PropertyList(),
+            [this](const PropertyList& properties) -> ReturnValue {
+                if (calibrate_mode == 1) {
+                    return std::string("当前正处于标定模式，舵机已经卸力；完成标定请调用 self.tars.calibrate(mode=0)");
+                }
+                ESP_LOGI(TAG, "MCP servo_disable");
+                tars_set_servo_torque(false);
+                return std::string("好的，已关闭全部舵机力矩（全舵机卸力），现在可以手动掰动双腿；恢复支撑请告诉我开启舵机使能");
+            });
+
+        mcp_server.AddTool("self.tars.servo_enable",
+            "全舵机使能（重新开启全部舵机力矩）。从卸力状态恢复全部舵机力矩，并恢复正常站姿、行走、表演动作和自动爬起控制。"
+            "适用于用户说'舵机使能''全舵机使能''开启舵机''恢复力矩''上力''恢复支撑'等。",
+            PropertyList(),
+            [this](const PropertyList& properties) -> ReturnValue {
+                if (calibrate_mode == 1) {
+                    return std::string("当前正处于标定模式，不能直接使能；请摆正站稳后调用 self.tars.calibrate(mode=0) 完成标定");
+                }
+                ESP_LOGI(TAG, "MCP servo_enable");
+                tars_set_servo_torque(true);
+                return std::string("好的，已使能全部舵机，已恢复正常站姿和控制");
             });
 
         mcp_server.AddTool("self.tars.calibrate",
