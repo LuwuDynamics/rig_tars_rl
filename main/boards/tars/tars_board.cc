@@ -669,6 +669,57 @@ private:
                 return std::string("现在做不了这个动作：学习型行为模式没有开启，或者不接受动作命令");
             });
 
+        mcp_server.AddTool("self.tars.rl_skill",
+            "启动或停止端侧强化学习 3 圈连续后滚翻立定技能（在 ESP32-S3 上 25Hz 实时运行双专家神经网络，依靠 IMU 四象限计数与闭环零抖动刹车自动完成 1080° 丝滑连转并稳稳站好）。name 取值："
+            "triple_roll=丝滑连转3圈后滚翻立定（1080°零停顿后滚翻 + 对称低通刹车 + 三段液压站立）；"
+            "stop=停止当前强化学习技能并安全恢复站姿。"
+            "适用于用户说'连转三圈''三连后滚翻''三次后滚翻''翻三圈''1080度后滚翻''丝滑连转三圈'等。",
+            PropertyList({
+                Property("name", kPropertyTypeString),
+            }),
+            [this](const PropertyList& properties) -> ReturnValue {
+                std::string name = properties["name"].value<std::string>();
+                std::transform(name.begin(), name.end(), name.begin(), [](unsigned char c) { return (char)std::tolower(c); });
+                static const struct { const char *alias; const char *name; } kSkillAlias[] = {
+                    {"三连后滚翻", "triple_roll"}, {"三次后滚翻", "triple_roll"}, {"翻三圈", "triple_roll"},
+                    {"连转三圈", "triple_roll"}, {"丝滑连转三圈", "triple_roll"}, {"丝滑连转3圈", "triple_roll"},
+                    {"后滚翻三圈", "triple_roll"}, {"后滚翻3圈", "triple_roll"}, {"1080度后滚翻", "triple_roll"},
+                    {"1080度滚翻", "triple_roll"}, {"三圈后滚翻", "triple_roll"}, {"3圈后滚翻", "triple_roll"},
+                    {"停", "stop"}, {"停止", "stop"}, {"停下", "stop"},
+                };
+                for (const auto& a : kSkillAlias) {
+                    if (name == a.alias) {
+                        name = a.name;
+                        break;
+                    }
+                }
+                ESP_LOGI(TAG, "MCP rl_skill name=%s", name.c_str());
+                if (name == "stop") {
+                    tars_rl_skill_stop();
+                    return std::string("好的，已停止强化学习后滚翻并恢复站姿");
+                }
+                if (!tars_servo_torque_enabled()) {
+                    return std::string("现在做不了：全舵机已卸力，请先调用 self.tars.servo_enable 使能舵机");
+                }
+                const int idx = tars_rl_skill_find(name.c_str());
+                if (idx < 0) {
+                    return std::string("未找到强化学习技能：") + name + "。可用技能：triple_roll(丝滑连转3圈后滚翻立定)、stop(停止)";
+                }
+                if (!tars_rl_active()) {
+                    return std::string("现在启动不了：学习型行为模式尚未开启（需要已完成 IMU 标定，开机约 4 秒自动开启）");
+                }
+                tars_set_vx(0);
+                tars_set_vyaw(0);
+                const int r = tars_rl_skill_start(idx);
+                if (r == 0) {
+                    return std::string("强化学习双专家神经网络已接管！正在执行丝滑连转 3 圈后滚翻并自动站好");
+                }
+                if (r == -3) {
+                    return std::string("现在启动不了：请先让 TARS 站直站稳再试");
+                }
+                return std::string("启动强化学习技能失败");
+            });
+
         mcp_server.AddTool("self.tars.servo_disable",
             "全舵机卸力（关闭全部舵机力矩）。调用后所有舵机立即断力变软、暂停走路/表演动作/自动平衡与自救起立，"
             "方便手动摆姿、拿取或让舵机休息降温；不会清除零位或 IMU 标定。恢复支撑请调用 self.tars.servo_enable。"

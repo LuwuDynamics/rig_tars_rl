@@ -95,6 +95,15 @@ int tars_rl_motion(int idx, int speed_pct);
 void tars_rl_motion_stop(void);
 const char *tars_rl_motion_face(int idx);   /* the screen emoji that goes with an emotion ("happy", "sad", ...), NULL for the plain show motions */
 int tars_rl_motion_ms(int idx, int speed_pct);   /* how long the motion takes at that speed [ms], 0 for a bad index */
+/* closed-loop RL neural network skills (generated into tars_rl_skills.h; default: triple_roll = 1080-deg seamless backward roll + zero-chatter catch) */
+int tars_rl_skill_count(void);
+const char *tars_rl_skill_name(int idx);
+int tars_rl_skill_find(const char *name);
+int tars_rl_skill_start(int idx);           /* 0 accepted, -1 unknown / not compiled, -2 learned mode off, -3 busy */
+int tars_rl_skill_start_turns(int idx, int turns); /* optional turn override (2..5; 0 = skill default 3 turns) */
+void tars_rl_skill_stop(void);
+const char *tars_rl_skill_active_name(void);
+const char *tars_rl_skill_face(int idx);
 /* the glue tells the board when a motion with a face starts (face = the emoji name) and when it is over (face = "neutral"): called from the control task,
  * so the callback must not block (schedule the display call on another task). */
 void tars_rl_set_face_cb(void (*cb)(void *ctx, const char *face), void *ctx);

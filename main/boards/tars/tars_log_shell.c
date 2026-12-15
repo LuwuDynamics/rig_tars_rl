@@ -1075,7 +1075,36 @@ static void cmd_learn(int argc, char **argv)
 {
     int32_t sec = 30;
     if (argc < 2) {
-        outf("@err usage: learn dry | learn on go [seconds 1..600, default 30] | learn off | learn auto off|on|walk go | learn log | learn tune ... | learn gait [0..6] [save] | learn straight [on|off] | learn motion [<name> [speed%%]|stop]");
+        outf("@err usage: learn dry | learn on go [seconds 1..600, default 30] | learn off | learn auto off|on|walk go | learn log | learn tune ... | learn gait [0..6] [save] | learn straight [on|off] | learn motion [<name> [speed%%]|stop] | learn skill [<name> [turns]|stop]");
+        return;
+    }
+    if (!strcmp(argv[1], "skill")) {                             /* learn skill [<name> [turns 2..5] | stop]: closed-loop RL skill (triple_roll) */
+        char names[128] = "";
+        for (int i = 0; i < tlp_rl_skill_count(); i++) {
+            const size_t len = strlen(names);
+            snprintf(names + len, sizeof names - len, "%s%s", i ? " " : "", tlp_rl_skill_name(i));
+        }
+        if (argc == 2) {
+            outf("@ok learn skill: %s   (learn skill <name> [turns 2..5] | learn skill stop)", names[0] ? names : "(none compiled)");
+            return;
+        }
+        if (argc == 3 && !strcmp(argv[2], "stop")) {
+            tlp_rl_skill_stop();
+            tlp_flush_msgs();
+            outf("@ok skill stop requested");
+            return;
+        }
+        int32_t turns = 0;
+        if (argc > 4 || (argc == 4 && (!tars_log_parse_i32(argv[3], &turns) || turns < 2 || turns > 5))) {
+            outf("@err usage: learn skill <%s> [turns 2..5] | learn skill stop", names[0] ? names : "name");
+            return;
+        }
+        const int r = tlp_rl_skill_start(argv[2], (int)turns);
+        tlp_flush_msgs();
+        if (r == 0) outf("@ok skill %s accepted (turns=%d) - closed-loop RL dual-expert active; 'learn skill stop' or estop ends it", argv[2], turns ? (int)turns : 3);
+        else if (r == -2) outf("@err learned mode is off: 'learn on go [sec]' first");
+        else if (r == -3) outf("@err busy: robot must be standing still and upright");
+        else outf("@err unknown RL skill '%s' (available: %s)", argv[2], names[0] ? names : "none");
         return;
     }
     if (!strcmp(argv[1], "motion")) {                            /* learn motion [<name> [speed 30..100] | stop]: a show motion where the robot stands (needs the learned mode ON) */

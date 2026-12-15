@@ -82,6 +82,11 @@ int tlp_rl_motion_count(void);
 const char *tlp_rl_motion_name(int idx);
 int tlp_rl_motion(const char *name, int speed_pct);
 void tlp_rl_motion_stop(void);
+/* closed-loop RL neural network skills (triple_roll: 1080-deg seamless backward roll + zero-chatter catch) */
+int tlp_rl_skill_count(void);
+const char *tlp_rl_skill_name(int idx);
+int tlp_rl_skill_start(const char *name, int turns);
+void tlp_rl_skill_stop(void);
 
 void tlp_info(char *buf, size_t n);       /* one line: build time, link, heap ... */
 void tlp_error_log(void (*output)(const char *, ...)); /* retained errors, oldest first */

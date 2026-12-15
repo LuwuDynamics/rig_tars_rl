@@ -54,6 +54,23 @@ float sim_motion_length(int idx) { (void)idx; return -1.0f; }
 void sim_motion_stop(void) { tars_ctrl_motion_stop(&C); }
 int sim_motion_end(void) { return C.motion_end; }
 
+/* Closed-loop RL skills from the TARS board sources (tars_rl_skills.h). */
+#ifdef WITH_RL_SKILLS
+#include "tars_rl_skills.h"
+static void skill_cb(const tars_mlp_t *mlp, const float obs[28], float act[3]) { tars_mlp_forward(mlp, obs, act); }
+int sim_skill_count(void) { return TARS_RL_SKILL_COUNT; }
+const char *sim_skill_name(int idx) { return idx >= 0 && idx < TARS_RL_SKILL_COUNT ? tars_rl_skills[idx].name : ""; }
+int sim_skill_start(int idx) { return idx >= 0 && idx < TARS_RL_SKILL_COUNT ? tars_ctrl_skill_start(&C, &tars_rl_skills[idx]) : -1; }
+int sim_skill_start_turns(int idx, int turns) { return idx >= 0 && idx < TARS_RL_SKILL_COUNT ? tars_ctrl_skill_start_turns(&C, &tars_rl_skills[idx], turns) : -1; }
+#else
+int sim_skill_count(void) { return 0; }
+const char *sim_skill_name(int idx) { (void)idx; return ""; }
+int sim_skill_start(int idx) { (void)idx; return -1; }
+int sim_skill_start_turns(int idx, int turns) { (void)idx; (void)turns; return -1; }
+#endif
+void sim_skill_stop(void) { tars_ctrl_skill_stop(&C); }
+int sim_skill_end(void) { return C.skill_end; }
+
 static float g_trim, g_hold_kp, g_hold_kd;
 void sim_set_heading(float trim, float kp, float kd)      /* effective from the next sim_reset */
 {
@@ -101,6 +118,9 @@ void sim_reset(float kp)
 #ifdef WITH_GETUP_NN
     C.getup_nn_fn = gn_cb;
     C.getup_nn_mode = g_getup_mode;
+#endif
+#ifdef WITH_RL_SKILLS
+    C.skill_nn_fn = skill_cb;
 #endif
     tars_mahony_init(&MF, kp);
     mf_ready = 0;

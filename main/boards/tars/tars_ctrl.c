@@ -30,7 +30,7 @@ const char *tars_state_name(tars_state_t s)
 {
     static const char *n[] = {"STAND", "WALK_F", "WALK_B", "TURN_L", "TURN_R", "FALLEN",
                               "GETUP1", "GETUP2A", "GETUP2B", "GETUP2C", "FAILED", "GETUP_NN", "MOTION",
-                              "RECOVER", "ROLL"};
+                              "RECOVER", "ROLL", "SKILL_NN"};
     return (unsigned)s < sizeof(n) / sizeof(n[0]) ? n[s] : "?";
 }
 
@@ -101,6 +101,13 @@ void tars_ctrl_reset(tars_ctrl_t *c)
     c->roll_target_revs = c->roll_revs = c->roll_phase = c->roll_retries = c->roll_seen_inv = c->roll_abort = 0;
     c->roll_t = 0.0f;
     memset(c->roll_q, 0, sizeof(c->roll_q));
+    c->skill_req = c->skill = NULL;
+    c->skill_req_turns = c->skill_target_turns = 0;
+    c->skill_wait = c->skill_acc = c->skill_fall_t = c->skill_stand_t = c->skill_brake_t = 0.0f;
+    c->skill_have_pf = c->skill_saw_inv = c->skill_inv_cnt = c->skill_brake = c->skill_abort = 0;
+    memset(c->skill_pf, 0, sizeof(c->skill_pf));
+    memset(c->skill_a, 0, sizeof(c->skill_a));
+    memset(c->skill_q, 0, sizeof(c->skill_q));
 }
 
 static void gait_eval_(const tars_gait_t *p, float t, float up0, float gyro_y, float kp_s, float kd_s, float amp_s, float *q, float *z)
@@ -170,7 +177,7 @@ int tars_ctrl_motion_start(tars_ctrl_t *c, const tars_motion_t *m, float speed)
 {
     if (!m || m->n < 2 || m->dt <= 0.0f || !m->hl || !m->hr || !m->z) return -1;
     if (c->state != TARS_S_STAND && !(c->state >= TARS_S_WALK_F && c->state <= TARS_S_TURN_R)) return -3;     /* falling, getting up, failed, or already performing */
-    if (c->motion_req) return -3;
+    if (c->motion_req || c->skill_req) return -3;
     /* Floor/crawl & roll motions (|tilt_limit_deg| >= 175) depend on dynamic tip-over impulse;
      * playing them at reduced speed (e.g. 50%) cuts angular acceleration to 1/4 and can stall upright. */
     const float min_speed = fabsf(m->tilt_limit_deg) >= 175.0f ? 1.0f : 0.3f;
@@ -189,6 +196,41 @@ void tars_ctrl_motion_stop(tars_ctrl_t *c)
     if (c->motion_req) { c->motion_req = NULL; c->motion_end = 2; }
     if (c->state == TARS_S_MOTION) c->motion_abort = 1;
     if (c->state == TARS_S_ROLL) { c->roll_abort = 1; if (!c->motion_end) c->motion_end = 2; }
+}
+
+int tars_ctrl_skill_start_turns(tars_ctrl_t *c, const tars_skill_t *s, int turns)
+{
+    if (!s || !s->mlp || s->policy_dt <= 0.0f || s->hip_scale <= 0.0f || s->lift_scale <= 0.0f || !c->skill_nn_fn) return -1;
+    if (c->state != TARS_S_STAND && !(c->state >= TARS_S_WALK_F && c->state <= TARS_S_TURN_R)) return -3;
+    if (c->motion_req || c->skill_req) return -3;
+    c->skill_req_turns = (turns >= 2 && turns <= 5) ? turns : 0;
+    c->skill_wait = 0.0f;
+    c->skill_end = 0;
+#if defined(__GNUC__)
+    __sync_synchronize();
+#endif
+    c->skill_req = s;
+    return 0;
+}
+
+int tars_ctrl_skill_start(tars_ctrl_t *c, const tars_skill_t *s)
+{
+    return tars_ctrl_skill_start_turns(c, s, 0);
+}
+
+void tars_ctrl_skill_stop(tars_ctrl_t *c)
+{
+    if (c->skill_req) { c->skill_req = NULL; c->skill_req_turns = 0; c->skill_end = 2; }
+    if (c->state == TARS_S_SKILL_NN) c->skill_abort = 1;
+}
+
+static void skill_frame_(const tars_ctrl_t *c, const tars_skill_t *s, const float up[3], const float gyro[3], float frame[12])
+{
+    for (int i = 0; i < 3; i++) { frame[i] = -up[i]; frame[3 + i] = gyro[i] * 0.25f; }
+    frame[6] = c->skill_q[0] / s->hip_scale;
+    frame[7] = c->skill_q[1] / s->hip_scale;
+    frame[8] = c->skill_q[2] / s->lift_scale;
+    for (int i = 0; i < 3; i++) frame[9 + i] = frame[6 + i];
 }
 
 static float smooth_(float u)
@@ -258,6 +300,7 @@ void tars_ctrl_step(tars_ctrl_t *c, const float up[3], const float gyro[3], floa
 
     c->t_state += dt;
     if (c->motion_req && c->state > TARS_S_TURN_R) { c->motion_req = NULL; c->motion_end = 5; }     /* a motion request does not outlive a fall / get-up / another motion */
+    if (c->skill_req && c->state > TARS_S_TURN_R) { c->skill_req = NULL; c->skill_req_turns = 0; c->skill_end = 5; }
 
     /* pitch rate for the walking feedback: optionally low-passed (the real robot's loop is slower than the simulated one) */
     float gy = gyro[1];
@@ -269,9 +312,9 @@ void tars_ctrl_step(tars_ctrl_t *c, const float up[3], const float gyro[3], floa
         c->gy_ok = 0;
     }
 
-    /* ------------------------------------------------ fall detection (all states except the get-up, recovery, roll and show motions) */
+    /* ------------------------------------------------ fall detection (all states except get-up, recovery, roll, RL skills and show motions) */
     if (c->state != TARS_S_GETUP1 && c->state != TARS_S_GETUP_NN && c->state != TARS_S_FALLEN && c->state != TARS_S_FAILED &&
-        c->state != TARS_S_MOTION && c->state != TARS_S_RECOVER && c->state != TARS_S_ROLL) {
+        c->state != TARS_S_MOTION && c->state != TARS_S_RECOVER && c->state != TARS_S_ROLL && c->state != TARS_S_SKILL_NN) {
         if (up[2] < c->fall_up_thresh) c->fall_t += dt; else c->fall_t = 0.0f;
         if (c->fall_t >= c->fall_time) {
             c->state = TARS_S_FALLEN;
@@ -325,6 +368,40 @@ void tars_ctrl_step(tars_ctrl_t *c, const float up[3], const float gyro[3], floa
                 return;
             }
             if (c->motion_wait > c->motion_wait_max) { c->motion_req = NULL; c->motion_end = 5; }
+        }
+        if (c->skill_req) {                        /* a requested RL skill starts from a still, upright stand with no walking command */
+            const tars_skill_t *s = c->skill_req;
+            c->skill_wait += dt;
+            if (c->state == TARS_S_STAND && up[2] > c->motion_start_up && wnorm < 1.0f && fabsf(cmd_vx) < c->cmd_deadband && fabsf(cmd_vyaw) < c->cmd_deadband) {
+                c->skill = s;
+                c->skill_req = NULL;
+                c->skill_abort = 0;
+                c->skill_end = 0;
+                c->skill_fall_t = c->skill_stand_t = c->skill_brake_t = 0.0f;
+                c->skill_have_pf = 0;
+                c->skill_saw_inv = 0;
+                c->skill_inv_cnt = 0;
+                c->skill_brake = 0;
+                if (s->auto_finish_stand >= 2) {
+                    c->skill_target_turns = (c->skill_req_turns >= 2) ? c->skill_req_turns : s->auto_finish_stand;
+                } else {
+                    c->skill_target_turns = s->auto_finish_stand;
+                }
+                c->skill_req_turns = 0;
+                c->skill_q[0] = c->skill_q[1] = c->hc;
+                c->skill_q[2] = c->zc;
+                c->skill_a[0] = clampf_(c->hc / s->hip_scale, -1.0f, 1.0f);
+                c->skill_a[1] = clampf_(c->hc / s->hip_scale, -1.0f, 1.0f);
+                c->skill_a[2] = clampf_(c->zc / s->lift_scale, -1.0f, 1.0f);
+                c->skill_acc = s->policy_dt;       /* decide immediately on the first tick */
+                c->state = TARS_S_SKILL_NN;
+                c->t_state = 0.0f;
+                c->gain = 0.0f;
+                ql = qr = c->hc; zt = c->zc;
+                out_q[0] = ql; out_q[1] = qr; *out_z = zt;
+                return;
+            }
+            if (c->skill_wait > c->motion_wait_max) { c->skill_req = NULL; c->skill_req_turns = 0; c->skill_end = 5; }
         }
         const tars_state_t want = decide_(c, cmd_vx, cmd_vyaw);
         if (is_walk_(c->state)) {
@@ -754,10 +831,169 @@ void tars_ctrl_step(tars_ctrl_t *c, const float up[3], const float gyro[3], floa
         break;
     }
 
-    case TARS_S_GETUP2A:                                         /* retract the legs, hold the arms */
+    case TARS_S_SKILL_NN: {
+        const tars_skill_t *s = c->skill;
+        if (!s || !c->skill_nn_fn) {
+            c->state = TARS_S_STAND; c->t_state = 0.0f;
+            ql = qr = c->hc; zt = c->zc;
+            break;
+        }
+        /* per-skill safety cutoff (sideways tip or excessive tilt for non-inverted skills) */
+        const int unsafe_up = (s->fall_up_thresh > -1.0f) && (up[2] < s->fall_up_thresh);
+        const int unsafe_side = fabsf(up[1]) > s->fall_side_thresh;
+        if (unsafe_up || unsafe_side) c->skill_fall_t += dt; else c->skill_fall_t = 0.0f;
+        if (c->skill_fall_t >= 0.25f) {
+            c->state = TARS_S_FALLEN; c->t_state = 0.0f; c->still_t = 0.0f; c->attempts = 0; c->gain = 0.0f;
+            c->skill_end = 4; c->skill = NULL;
+            ql = c->skill_q[0]; qr = c->skill_q[1]; zt = c->skill_q[2];
+            c->hc = 0.5f * (ql + qr); c->zc = zt;
+            break;
+        }
+        /* walk command, explicit stop, catch timeout, or overall duration timeout exits cleanly */
+        if (!c->skill_abort && (fabsf(cmd_vx) >= c->cmd_deadband || fabsf(cmd_vyaw) >= c->cmd_deadband)) {
+            c->skill_abort = 1;
+            c->skill_end = 3;
+        }
+        const float max_dur = (s->auto_finish_stand >= 2 && s->duration_s > 0.0f)
+                                  ? fmaxf(6.5f, s->duration_s + 2.5f * (float)(c->skill_target_turns - s->auto_finish_stand))
+                                  : s->duration_s;
+        const int catch_timeout = (s->auto_finish_stand >= 2 && c->skill_brake && c->skill_brake_t >= 2.8f);
+        if (c->skill_abort || catch_timeout || (max_dur > 0.0f && c->t_state >= max_dur)) {
+            if (!c->skill_end) c->skill_end = c->skill_abort ? 2 : 1;
+            c->skill = NULL;
+            ql = c->skill_q[0]; qr = c->skill_q[1]; zt = c->skill_q[2];
+            c->hc = 0.5f * (ql + qr); c->zc = zt;
+            if (up[2] < 0.70f) {
+                c->state = TARS_S_FALLEN;
+            } else if (!c->skill_abort && s->auto_finish_stand > 0 && up[2] >= 0.92f) {
+                c->state = TARS_S_GETUP2A;
+            } else {
+                c->state = TARS_S_STAND;
+            }
+            c->t_state = 0.0f; c->still_t = 0.0f; c->fall_t = 0.0f; c->gain = 0.0f; c->attempts = 0;
+            break;
+        }
+
+        /* evaluate neural network at s->policy_dt with exact 20 ms prior frame spacing */
+        float frame[12];
+        c->skill_acc += dt;
+        if (s->policy_dt > 0.025f && !c->skill_have_pf && c->skill_acc >= s->policy_dt - 0.0205f) {
+            skill_frame_(c, s, up, gyro, c->skill_pf);
+            c->skill_have_pf = 1;
+        }
+        if (c->skill_acc >= s->policy_dt - 1e-4f) {
+            float obs[28], act[3];
+            skill_frame_(c, s, up, gyro, frame);
+            if (s->auto_finish_stand >= 2) {
+                /* Seamless N-turn continuous backward pinwheel (s->mlp) + final-turn IMU-latched zero-chatter catch (s->catch_mlp) */
+                if (c->skill_brake) {
+                    obs[0] = fminf(c->skill_brake_t / 10.0f, 1.5f);
+                    obs[1] = obs[2] = 0.0f;
+                    obs[3] = s->catch_mlp ? 0.0f : 1.0f;
+                } else {
+                    const float ph = TWO_PI * fmodf(s->phase_hz * c->t_state, 1.0f);
+                    obs[0] = 0.0f;
+                    obs[1] = sinf(ph);
+                    obs[2] = cosf(ph);
+                    obs[3] = 0.0f;
+                }
+            } else {
+                obs[0] = s->time_obs ? fminf(c->t_state / 10.0f, 1.5f) : 0.0f;
+                if (s->phase_hz > 0.0f) {
+                    const float ph = TWO_PI * fmodf(s->phase_hz * c->t_state, 1.0f);
+                    obs[1] = sinf(ph);
+                    obs[2] = cosf(ph);
+                } else {
+                    obs[1] = obs[2] = 0.0f;
+                }
+                obs[3] = 0.0f;
+            }
+            memcpy(&obs[4], frame, sizeof(frame));
+            memcpy(&obs[16], c->skill_have_pf ? c->skill_pf : frame, sizeof(frame));
+            const tars_mlp_t *active_mlp = (c->skill_brake && s->catch_mlp) ? s->catch_mlp : s->mlp;
+            c->skill_nn_fn(active_mlp, obs, act);
+            if (s->auto_finish_stand >= 2 && c->skill_brake) {
+                /* Zero-chatter symmetric + first-order LPF during final-turn catch (1:1 with PinwheelCatchEnv):
+                 * eliminates 12.5 Hz anti-phase arm servo chatter by construction. */
+                const float sym = 0.5f * (clampf_(act[0], -1.0f, 1.0f) + clampf_(act[1], -1.0f, 1.0f));
+                const float az = clampf_(act[2], -1.0f, 1.0f);
+                c->skill_a[0] = 0.40f * c->skill_a[0] + 0.60f * sym;
+                c->skill_a[1] = 0.40f * c->skill_a[1] + 0.60f * sym;
+                c->skill_a[2] = 0.40f * c->skill_a[2] + 0.60f * az;
+            } else {
+                for (int i = 0; i < 3; i++) c->skill_a[i] = clampf_(act[i], -1.0f, 1.0f);
+            }
+            c->skill_acc -= s->policy_dt;
+            if (c->skill_acc < 0.0f) c->skill_acc = 0.0f;
+            if (s->policy_dt <= 0.025f) {
+                memcpy(c->skill_pf, frame, sizeof(frame));
+                c->skill_have_pf = 1;
+            } else {
+                c->skill_have_pf = 0;
+            }
+        }
+        c->skill_q[0] = slew_(c->skill_q[0], c->skill_a[0] * s->hip_scale, s->hip_rate, dt);
+        c->skill_q[1] = slew_(c->skill_q[1], c->skill_a[1] * s->hip_scale, s->hip_rate, dt);
+        c->skill_q[2] = slew_(c->skill_q[2], c->skill_a[2] * s->lift_scale, s->lift_rate, dt);
+        ql = c->skill_q[0]; qr = c->skill_q[1]; zt = c->skill_q[2];
+        c->hc = 0.5f * (ql + qr);
+        c->zc = zt;
+
+        if (c->skill_brake) c->skill_brake_t += dt;
+
+        /* True 4-quadrant full-circle backward-roll counter (0->90->180->270->360, immune to backward rock):
+         *   stage 0 -> 1: passed  90 deg backward (up[0] > +0.50)
+         *   stage 1 -> 2: passed 180 deg inverted (up[2] < -0.50); latches skill_brake on final turn (e.g. 900 deg for 3 turns)
+         *   stage 2 -> 3: passed 270 deg rising   (up[0] < -0.50)
+         *   stage 3 -> 0: passed 360 deg upright  (up[2] > +0.60) -> skill_inv_cnt++ */
+        if (c->skill_saw_inv == 0) {
+            if (up[0] > 0.50f) c->skill_saw_inv = 1;
+        } else if (c->skill_saw_inv == 1) {
+            if (up[2] < -0.50f) {
+                c->skill_saw_inv = 2;
+                if (s->auto_finish_stand >= 2 && !c->skill_brake && c->skill_inv_cnt >= (c->skill_target_turns - 1)) {
+                    const float h_avg = clampf_(0.5f * (c->skill_q[0] + c->skill_q[1]) / s->hip_scale, -1.0f, 1.0f);
+                    c->skill_a[0] = h_avg;
+                    c->skill_a[1] = h_avg;
+                    c->skill_a[2] = clampf_(c->skill_q[2] / s->lift_scale, -1.0f, 1.0f);
+                    c->skill_brake = 1;
+                    c->skill_brake_t = 0.0f;
+                    c->skill_acc = s->policy_dt;
+                    c->skill_have_pf = 0;
+                }
+            } else if (up[2] > 0.85f && up[0] < 0.10f) {
+                c->skill_saw_inv = 0;
+            }
+        } else if (c->skill_saw_inv == 2) {
+            if (up[0] < -0.50f) {
+                c->skill_saw_inv = 3;
+            } else if (up[2] > 0.60f && !c->skill_brake) {
+                c->skill_saw_inv = 0;
+            }
+        } else {
+            if (up[2] > 0.60f) {
+                c->skill_inv_cnt++;
+                c->skill_saw_inv = 0;
+            }
+        }
+
+        if (s->auto_finish_stand >= 2 && c->skill_brake && c->skill_inv_cnt >= c->skill_target_turns) {
+            /* Final turn caught upright: wait 0.22 s dead-vertical calm (up_z>0.990, wn<0.65) -> GETUP2A/2B/2C -> STAND */
+            if (up[2] > 0.990f && wnorm < 0.65f) c->skill_stand_t += dt;
+            else c->skill_stand_t = 0.0f;
+            if (c->skill_stand_t >= 0.22f) {
+                c->skill_end = 1; c->skill = NULL;
+                c->hc = 0.5f * (ql + qr); c->zc = zt;
+                c->state = TARS_S_GETUP2A; c->t_state = 0.0f; c->fall_t = 0.0f; c->gain = 0.0f;
+            }
+        }
+        break;
+    }
+
+    case TARS_S_GETUP2A:                                         /* retract the legs, hold the arms until calm */
         c->zc = slew_(c->zc, c->lift_up, 0.05f, dt);
         ql = qr = c->hc; zt = c->zc;
-        if (fabsf(c->zc - c->lift_up) < 0.0005f) { c->state = TARS_S_GETUP2B; c->t_state = 0.0f; }
+        if (fabsf(c->zc - c->lift_up) < 0.0005f && (wnorm < 0.8f || c->t_state >= 0.7f)) { c->state = TARS_S_GETUP2B; c->t_state = 0.0f; }
         break;
 
     case TARS_S_GETUP2B:                                         /* arms down to vertical, feet stay clear */

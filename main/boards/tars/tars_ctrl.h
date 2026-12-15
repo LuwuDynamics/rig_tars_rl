@@ -20,6 +20,8 @@
 
 #include <stdint.h>
 
+#include "tars_rl_core.h"
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -54,13 +56,34 @@ typedef struct {
     const char *face;              /* emoji of the screen that goes with the motion (an emotion), NULL = none          */
 } tars_motion_t;
 
+/* Closed-loop RL dual-expert skill descriptor (generated into tars_rl_skills.h by tars_rl/skills/export_skill_c.py).
+ * Runs a 28-D observation MLP (and optional final-turn symmetric catch_mlp) at 1/policy_dt Hz inside TARS_S_SKILL_NN. */
+typedef struct {
+    const char *name;
+    const tars_mlp_t *mlp;         /* primary rolling / control policy MLP */
+    const tars_mlp_t *catch_mlp;   /* optional final-turn active catch & upright brake MLP (NULL if single-policy) */
+    const char *face;              /* optional emoji name while active (NULL = none) */
+    float policy_dt;               /* s between MLP evaluations (0.04 = 25 Hz) */
+    float hip_scale;               /* rad corresponding to action = +-1.0 (2.4) */
+    float lift_scale;              /* m corresponding to action = +-1.0 (0.014) */
+    float hip_rate;                /* max slew rate [rad/s] (8.0) */
+    float lift_rate;               /* max lift slew rate [m/s] (0.25) */
+    float duration_s;              /* auto-stop safety timeout [s] (0 = indefinite) */
+    float fall_up_thresh;          /* abort to FALLEN if up[2] < this for 0.25 s (<-1 disables for inverted rolls) */
+    float fall_side_thresh;        /* abort to FALLEN if |up[1]| > this for 0.25 s */
+    int   time_obs;                /* 1: feed min(t/10, 1.5) into obs[0] */
+    int   auto_finish_stand;       /* >=2: seamless N-turn backward pinwheel -> final-crest catch_mlp -> hydraulic GETUP2A/2B/2C -> STAND */
+    float phase_hz;                /* >0: periodic phase oscillator (sin, cos) in obs[1..2] */
+} tars_skill_t;
+
 typedef enum {
     TARS_S_STAND = 0, TARS_S_WALK_F, TARS_S_WALK_B, TARS_S_TURN_L, TARS_S_TURN_R,
     TARS_S_FALLEN, TARS_S_GETUP1, TARS_S_GETUP2A, TARS_S_GETUP2B, TARS_S_GETUP2C, TARS_S_FAILED,
     TARS_S_GETUP_NN,               /* the learned (neural network) get-up                                                                              */
     TARS_S_MOTION,                 /* a show motion from a table (also floor crawls when tilt_limit_deg >= 175)                                        */
     TARS_S_RECOVER,                /* appended: escape from side-lying (|up[1]| > 0.8) or upside-down (up[2] < -0.5) onto front/back -> GETUP_NN       */
-    TARS_S_ROLL                    /* appended: IMU-closed-loop rolling motions (frontflip +360, backflip -360, pinwheel +1080)                        */
+    TARS_S_ROLL,                   /* appended: IMU-closed-loop rolling motions (frontflip +360, backflip -360, pinwheel +1080)                        */
+    TARS_S_SKILL_NN                /* appended: closed-loop RL neural network skill (triple_roll 1080-deg seamless backward roll + zero-chatter catch) */
 } tars_state_t;
 
 typedef struct {
@@ -167,6 +190,26 @@ typedef struct {
     int   roll_abort;
     float roll_t;                  /* elapsed time in current roll phase */
     float roll_q[3];               /* slew-limited targets during TARS_S_ROLL */
+    /* Closed-loop RL dual-expert skill runtime (TARS_S_SKILL_NN: seamless 3-turn backward roll + symmetric catch) */
+    void (*skill_nn_fn)(const tars_mlp_t *mlp, const float obs[28], float act[3]);
+    const tars_skill_t *skill_req; /* pending skill request (set last by tars_ctrl_skill_start_turns) */
+    const tars_skill_t *skill;     /* active skill */
+    int   skill_req_turns;         /* optional requested turn count override (2..5; 0 = skill default) */
+    int   skill_target_turns;      /* active turn count target (default 3 = 1080 deg) */
+    float skill_wait;
+    float skill_acc;
+    int   skill_have_pf;
+    float skill_pf[12];
+    float skill_a[3];              /* active normalized targets (symmetric + LPF during final-turn catch) */
+    float skill_q[3];              /* slew-limited joint targets: {hl [rad], hr [rad], z [m]} */
+    float skill_fall_t;
+    float skill_stand_t;
+    float skill_brake_t;
+    int   skill_saw_inv;           /* 4-quadrant roll progress: 0->90->180->270->360 */
+    int   skill_inv_cnt;           /* completed full 360-deg backward revolutions */
+    int   skill_brake;             /* 1: final-turn crest crossed -> active zero-chatter PPO catch_mlp */
+    int   skill_abort;
+    int   skill_end;               /* 1 completed, 2 stopped, 3 walk cmd, 4 fell, 5 request timed out */
 } tars_ctrl_t;
 
 /* 1 if every parameter of a gait lies inside the ranges the gait search used (+2 % of the range); a gait that arrives over the serial line must pass */
@@ -190,6 +233,11 @@ void tars_ctrl_step(tars_ctrl_t *c, const float up[3], const float gyro[3], floa
 int tars_ctrl_motion_start(tars_ctrl_t *c, const tars_motion_t *m, float speed);
 /* cut a motion short (or withdraw a request); the hips and the lift go home by themselves */
 void tars_ctrl_motion_stop(tars_ctrl_t *c);
+
+/* Start/stop a closed-loop RL neural network skill (safe from another task; starts once upright and still). */
+int  tars_ctrl_skill_start(tars_ctrl_t *c, const tars_skill_t *s);
+int  tars_ctrl_skill_start_turns(tars_ctrl_t *c, const tars_skill_t *s, int turns);
+void tars_ctrl_skill_stop(tars_ctrl_t *c);
 
 const char *tars_state_name(tars_state_t s);
 

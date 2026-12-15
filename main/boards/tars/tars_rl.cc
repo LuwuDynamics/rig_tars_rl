@@ -48,6 +48,10 @@ extern "C" {
 #include "tars_rl_getup_nn_weights.h" /* learned get-up network (PPO in simulation, tars_rl/rl/export_getup_c.py); without this file only the keyframe get-up exists */
 #define TARS_HAVE_GETUP_NN 1
 #endif
+#if __has_include("tars_rl_skills.h")
+#include "tars_rl_skills.h"           /* closed-loop RL dual-expert skills (tars_rl/skills/export_skill_c.py): triple_roll */
+#define TARS_HAVE_RL_SKILLS 1
+#endif
 #endif
 
 /* imu.cc defines these (not declared in imu.h): gyro in deg/s with the legacy x/y swap */
@@ -103,6 +107,9 @@ void apply_gait_set(int idx)
 }
 #ifdef TARS_HAVE_GETUP_NN
 void getup_nn_cb(void *, const float obs[28], float act[3]) { tars_mlp_forward_static(&tars_getup_nn_mlp, obs, act); }      /* robot_task has a small stack: static scratch */
+#endif
+#ifdef TARS_HAVE_RL_SKILLS
+void skill_nn_cb(const tars_mlp_t *mlp, const float obs[28], float act[3]) { tars_mlp_forward_static(mlp, obs, act); }
 #endif
 
 tars_mahony_t s_mf;
@@ -363,6 +370,9 @@ void tars_rl_init(void)
     s_ctrl.getup_nn_fn = getup_nn_cb;
     s_ctrl.getup_nn_mode = s_getup_mode;
 #endif
+#ifdef TARS_HAVE_RL_SKILLS
+    s_ctrl.skill_nn_fn = skill_nn_cb;
+#endif
     hist_push(4, -1, (int)esp_reset_reason(), nullptr, 0);          /* why did we (re)start: power-on / brownout / crash / watchdog */
     xTaskCreatePinnedToCore(imu_task, "tars_rl_imu", 3072, nullptr, 6, &s_imu_task, 1);
     ESP_LOGI(TAG, "learned-behaviour runtime ready (gait set %d, autostart mode %d)", (int)s_gait_set, (int)s_auto_mode);
@@ -473,7 +483,10 @@ void tars_rl_update(float vx_counts, float vyaw_counts)
         if (s_face_cb && s_ctrl.state == TARS_S_MOTION && s_ctrl.motion && s_ctrl.motion->face) {          /* an emotion starts: its face */
             s_face_cb(s_face_ctx, s_ctrl.motion->face);
             s_face_shown = true;
-        } else if (s_face_cb && s_face_shown && s_ctrl.state != TARS_S_MOTION) {                           /* it is over (or cut short, or a fall): back to the normal face */
+        } else if (s_face_cb && s_ctrl.state == TARS_S_SKILL_NN && s_ctrl.skill && s_ctrl.skill->face) {   /* an RL skill starts: show its signature face */
+            s_face_cb(s_face_ctx, s_ctrl.skill->face);
+            s_face_shown = true;
+        } else if (s_face_cb && s_face_shown && s_ctrl.state != TARS_S_MOTION && s_ctrl.state != TARS_S_SKILL_NN) {  /* over/stopped/fell: back to normal face */
             s_face_cb(s_face_ctx, "neutral");
             s_face_shown = false;
         }
@@ -800,6 +813,84 @@ void tars_rl_motion_stop(void)
 {
     tars_ctrl_motion_stop(&s_ctrl);
     RLOG("motion stop requested");
+}
+
+int tars_rl_skill_count(void)
+{
+#ifdef TARS_HAVE_RL_SKILLS
+    return TARS_RL_SKILL_COUNT;
+#else
+    return 0;
+#endif
+}
+
+const char *tars_rl_skill_name(int idx)
+{
+#ifdef TARS_HAVE_RL_SKILLS
+    return idx >= 0 && idx < TARS_RL_SKILL_COUNT ? tars_rl_skills[idx].name : "?";
+#else
+    (void)idx;
+    return "?";
+#endif
+}
+
+int tars_rl_skill_find(const char *name)
+{
+#ifdef TARS_HAVE_RL_SKILLS
+    for (int i = 0; name && i < TARS_RL_SKILL_COUNT; i++) {
+        if (!strcmp(name, tars_rl_skills[i].name)) return i;
+    }
+#else
+    (void)name;
+#endif
+    return -1;
+}
+
+int tars_rl_skill_start_turns(int idx, int turns)
+{
+#ifdef TARS_HAVE_RL_SKILLS
+    if (idx < 0 || idx >= TARS_RL_SKILL_COUNT) return -1;
+    if (!s_enabled || !s_cmd_enabled) return -2;
+    const int r = tars_ctrl_skill_start_turns(&s_ctrl, &tars_rl_skills[idx], turns);
+    if (r == 0) {
+        RLOG("rl skill '%s' requested (turns=%d, starts when standing still and upright)", tars_rl_skills[idx].name, turns);
+    }
+    return r;
+#else
+    (void)idx; (void)turns;
+    return -1;
+#endif
+}
+
+int tars_rl_skill_start(int idx)
+{
+    return tars_rl_skill_start_turns(idx, 0);
+}
+
+void tars_rl_skill_stop(void)
+{
+    tars_ctrl_skill_stop(&s_ctrl);
+    RLOG("rl skill stop requested");
+}
+
+const char *tars_rl_skill_active_name(void)
+{
+#ifdef TARS_HAVE_RL_SKILLS
+    if (!s_enabled) return nullptr;
+    if (s_ctrl.state == TARS_S_SKILL_NN && s_ctrl.skill) return s_ctrl.skill->name;
+    if (s_ctrl.skill_req) return s_ctrl.skill_req->name;
+#endif
+    return nullptr;
+}
+
+const char *tars_rl_skill_face(int idx)
+{
+#ifdef TARS_HAVE_RL_SKILLS
+    return idx >= 0 && idx < TARS_RL_SKILL_COUNT ? tars_rl_skills[idx].face : nullptr;
+#else
+    (void)idx;
+    return nullptr;
+#endif
 }
 
 const char *tars_rl_gait_name(int idx) { return idx >= 0 && idx < kNumGaitSets ? kGaitSets[idx].name : "?"; }

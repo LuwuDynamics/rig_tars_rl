@@ -387,6 +387,10 @@ int tlp_rl_motion_count(void) { return tars_rl_motion_count(); }
 const char *tlp_rl_motion_name(int idx) { return tars_rl_motion_name(idx); }
 int tlp_rl_motion(const char *name, int speed_pct) { return tars_rl_motion(tars_rl_motion_find(name), speed_pct); }
 void tlp_rl_motion_stop(void) { tars_rl_motion_stop(); }
+int tlp_rl_skill_count(void) { return tars_rl_skill_count(); }
+const char *tlp_rl_skill_name(int idx) { return tars_rl_skill_name(idx); }
+int tlp_rl_skill_start(const char *name, int turns) { return tars_rl_skill_start_turns(tars_rl_skill_find(name), turns); }
+void tlp_rl_skill_stop(void) { tars_rl_skill_stop(); }
 
 void tlp_info(char *buf, size_t n)
 {
