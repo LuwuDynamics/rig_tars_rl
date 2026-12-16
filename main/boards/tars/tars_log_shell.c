@@ -186,7 +186,7 @@ static int32_t div_round(int32_t a, int32_t b)
 {
     return (a >= 0 ? a + b / 2 : a - b / 2) / b;
 }
-static int32_t acc_milli(int16_t lsb) { return div_round((int32_t)lsb * 9800, 16384); }   /* m/s^2 * 1000 */
+static int32_t acc_milli(int16_t lsb) { return div_round((int32_t)lsb * 9800, 4096); }    /* m/s^2 * 1000 (+-8 g) */
 static int32_t gyro_milli(int16_t lsb) { return div_round((int32_t)lsb * 125, 4); }       /* deg/s * 1000 */
 
 static const char *mode_name(void)
@@ -421,7 +421,7 @@ static void dump_start(void)
 static void dump_header(void)
 {
     dbuf_linef("@begin dump kind=%s events=%u dropped=%u", S.kind, (unsigned)(S.dump_end - S.dump_idx), (unsigned)S.ring.dropped);
-    dbuf_linef("@meta fw=" FW_TAG " zero=%d,%d,%d mask=%d,%d,%d acc_lsb_per_g=16384 g_mm_s2=9800 gyro_lsb_per_dps=32 up_scale=10000 vxy=int8x2",
+    dbuf_linef("@meta fw=" FW_TAG " zero=%d,%d,%d mask=%d,%d,%d acc_lsb_per_g=4096 g_mm_s2=9800 gyro_lsb_per_dps=32 up_scale=10000 vxy=int8x2",
                tlp_zero_pos(0), tlp_zero_pos(1), tlp_zero_pos(2), tlp_servo_mask(0), tlp_servo_mask(1), tlp_servo_mask(2));
     dbuf_linef("@meta args=%s", S.args[0] ? S.args : "-");
     dbuf_line("@fmt I t_us,ax,ay,az,gx,gy,gz,ux,uy,uz,flags,state,vxy");
@@ -544,7 +544,7 @@ static void print_watch(int64_t now)
     {
         const float ax = S.imu.acc[0], ay = S.imu.acc[1], az = S.imu.acc[2];
         ln_s(&l, " |a|=");
-        ln_m(&l, (int32_t)(sqrtf(ax * ax + ay * ay + az * az) * (9800.0f / 16384.0f) + 0.5f), 2);
+        ln_m(&l, (int32_t)(sqrtf(ax * ax + ay * ay + az * az) * (9800.0f / 4096.0f) + 0.5f), 2);
     }
     ln_s(&l, " gyro=");
     for (int i = 0; i < 3; i++) {
@@ -1423,28 +1423,43 @@ static void cmd_imu(int argc, char **argv)
             tlp_delay_ms(20);
         }
     } else if (!strcmp(sub, "reinit")) {
-        /* soft reset of the sensor, then the same configuration the stock driver writes (imu.cc) */
+        /* soft reset of the sensor, then the QMI8658A datasheet configuration matching imu.cc (+-8g, +-1024dps, 24.2Hz LPF, SyncSample) */
         tlp_imu_write(0x60, 0xB0);
-        tlp_delay_ms(30);
+        tlp_delay_ms(50);
         uint8_t rst = 0;
         tlp_imu_read(0x4D, &rst, 1);
         outf("# imu soft reset: RST_RESULT=0x%02x (0x80 = done)", rst);
+        tlp_imu_write(0x08, 0x00);
         tlp_imu_write(0x02, 0x40);
-        tlp_imu_write(0x08, 0x03);
-        tlp_imu_write(0x03, 0x04);
+        tlp_imu_write(0x09, 0x80);
+        tlp_imu_write(0x0B, 0x01);
+        tlp_imu_write(0x0A, 0x12);
+        for (int i = 0; i < 50; i++) {
+            uint8_t st = 0;
+            if (tlp_imu_read(0x2D, &st, 1) && (st & 0x80)) break;
+            tlp_delay_ms(1);
+        }
+        tlp_imu_write(0x0A, 0x00);
+        for (int i = 0; i < 50; i++) {
+            uint8_t st = 0;
+            if (tlp_imu_read(0x2D, &st, 1) && (st & 0x80) == 0) break;
+            tlp_delay_ms(1);
+        }
+        tlp_imu_write(0x03, 0x24);
         tlp_imu_write(0x04, 0x64);
-        tlp_imu_write(0x06, 0x00);
-        tlp_delay_ms(80);
+        tlp_imu_write(0x06, 0x55);
+        tlp_imu_write(0x08, 0x83);
+        tlp_delay_ms(250);
         imu_regs();
     } else if (!strcmp(sub, "fs")) {
         int32_t fs = 0;
         if (argc < 3 || !tars_log_parse_i32(argv[2], &fs) || fs < 0 || fs > 3) {
-            outf("@err usage: imu fs <0..3>   accelerometer full scale +-2/4/8/16 g (the firmware assumes 0; 'imu reinit' or a reboot restores it)");
+            outf("@err usage: imu fs <0..3>   accelerometer full scale +-2/4/8/16 g (the firmware assumes 2 = +-8g; 'imu reinit' or a reboot restores it)");
             return;
         }
         tlp_imu_write(0x03, (uint8_t)((fs << 4) | 0x04));
         tlp_delay_ms(60);
-        outf("# imu accelerometer full scale index %d (counts per g: %d); the stock scaling still assumes 16384", (int)fs, 16384 >> fs);
+        outf("# imu accelerometer full scale index %d (counts per g: %d); the stock scaling assumes 4096", (int)fs, 16384 >> fs);
         imu_regs();
     } else {
         outf("@err usage: imu [regs | raw [n] | reinit | fs <0..3>]");

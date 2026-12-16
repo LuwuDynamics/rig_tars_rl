@@ -603,15 +603,14 @@ private:
             });
 
         mcp_server.AddTool("self.tars.motion",
-            "TARS 表演一个动作、手势舞蹈、趴地爬行/翻滚特技，或用身体表达情绪，做完自己回到站姿，约 5~14 秒。name 取值——"
+            "TARS 表演一个动作、手势舞蹈、趴地爬行，或用身体表达情绪，做完自己回到站姿，约 5~14 秒。name 取值——"
             "动作：nod=点头，bow=鞠躬(行礼/拜年/道谢)，headbang=甩头(摇头晃脑/摇滚)；"
             "手势和舞蹈（收臂后自由挥动）：wave=招手(打招呼/挥手/你好/再见)，cheer=欢呼(万岁/庆祝)，windmill=风车(转手臂)，"
             "robotdance=机器人舞(跳舞)，swim=游泳，twist=扭一扭；"
-            "趴爬和翻滚特技（做完会自动站起来）：crawl_alt=匍匐爬行(双腿交替趴着走)，crawl_sync=海豹撑爬(双腿同步趴爬)，"
-            "pinwheel=风火轮疾走(连续前滚翻奔跑)，frontflip=前滚翻，backflip=后滚翻；"
+            "趴爬动作（做完会自动站起来）：crawl_alt=匍匐爬行(双腿交替趴着走)，crawl_sync=海豹撑爬(双腿同步趴爬)；"
             "情绪：happy=开心，sad=难过/伤心，angry=生气，scared=害怕，surprised=惊讶，shy=害羞，curious=好奇，sleepy=犯困/打哈欠，"
             "proud=得意/骄傲，laugh=大笑，loving=撒娇/喜爱，impatient=不耐烦；stop=立刻停下并站好。speed 为播放速度百分比(30-100，默认 100)，想慢一点就调小。"
-            "适用于用户说'点头''鞠个躬''招招手''跳个舞''趴着爬''匍匐前进''海豹爬''风火轮''前滚翻''后滚翻''开心一下'等。"
+            "适用于用户说'点头''鞠个躬''招招手''跳个舞''趴着爬''匍匐前进''海豹爬''开心一下'等。"
             "正在走路时会先停下再做；摔倒或正在爬起时做不了；需要学习型行为模式已开启(默认开机约 4 秒后自动开启)。动作开始后立即返回，不用等它做完。",
             PropertyList({
                 Property("name", kPropertyTypeString),
@@ -630,8 +629,7 @@ private:
                     {"得意", "proud"}, {"骄傲", "proud"}, {"大笑", "laugh"}, {"笑", "laugh"}, {"撒娇", "loving"}, {"喜爱", "loving"}, {"不耐烦", "impatient"},
                     {"匍匐爬行", "crawl_alt"}, {"匍匐前进", "crawl_alt"}, {"交替爬", "crawl_alt"}, {"趴着走", "crawl_alt"}, {"趴着爬", "crawl_alt"},
                     {"海豹爬", "crawl_sync"}, {"海豹撑爬", "crawl_sync"}, {"同步爬", "crawl_sync"},
-                    {"风火轮", "pinwheel"}, {"风火轮疾走", "pinwheel"}, {"翻滚疾走", "pinwheel"}, {"连续翻滚", "pinwheel"},
-                    {"前滚翻", "frontflip"}, {"前翻", "frontflip"}, {"后滚翻", "backflip"}, {"后翻", "backflip"},
+                    // 暂在 MCP 隐藏（保留固件底层和串口调试入口）：pinwheel / frontflip / backflip
                     {"停", "stop"}, {"停止", "stop"}};
                 for (const auto& a : kAlias) {
                     if (name == a.alias) {
@@ -644,10 +642,11 @@ private:
                     tars_rl_motion_stop();
                     return std::string("好的，已经停下动作并站好");
                 }
-                const int idx = tars_rl_motion_find(name.c_str());
+                const bool hidden_in_mcp = (name == "pinwheel" || name == "frontflip" || name == "backflip");
+                const int idx = hidden_in_mcp ? -1 : tars_rl_motion_find(name.c_str());
                 if (idx < 0) {
                     return std::string("没有这个动作：") + name + "。可以做：nod(点头)、bow(鞠躬)、headbang(甩头)，手势 wave(招手)、cheer(欢呼)、windmill(风车)、robotdance(机器人舞)、"
-                           "swim(游泳)、twist(扭一扭)，趴爬翻滚 crawl_alt(匍匐爬行)、crawl_sync(海豹撑爬)、pinwheel(风火轮疾走)、frontflip(前滚翻)、backflip(后滚翻)，"
+                           "swim(游泳)、twist(扭一扭)，趴爬 crawl_alt(匍匐爬行)、crawl_sync(海豹撑爬)，"
                            "情绪 happy(开心)、sad(难过)、angry(生气)、scared(害怕)、surprised(惊讶)、shy(害羞)、curious(好奇)、"
                            "sleepy(犯困)、proud(得意)、laugh(大笑)、loving(撒娇)、impatient(不耐烦)";
                 }

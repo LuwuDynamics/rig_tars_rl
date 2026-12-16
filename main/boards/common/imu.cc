@@ -5,13 +5,14 @@
 #include "freertos/task.h"
 #include "driver/i2c_master.h"
 #include "esp_log.h"
+#include "esp_rom_sys.h"
 #include "esp_timer.h"
 #include <cstdio>
 #include <cmath>
 
 #define TAG "QMI8658C"
 
-// 与 QMI8658C.cpp / 手册一致的寄存器与器件地址（QMI8658C.h 等价定义）
+// 与 QMI8658A Rev A 规格书一致的寄存器与器件地址
 #define QMI8658C_I2C_ADDRESS_ALT 0x6A
 #define QMI8658C_I2C_ADDRESS     0x6B
 #define QMI8658C_REG_WHO_AM_I    0x00
@@ -20,8 +21,32 @@
 #define QMI8658C_REG_CTRL3       0x04
 #define QMI8658C_REG_CTRL5       0x06
 #define QMI8658C_REG_CTRL7       0x08
+#define QMI8658C_REG_CTRL8       0x09
+#define QMI8658C_REG_CTRL9       0x0A
+#define QMI8658C_REG_CAL1_L      0x0B
+#define QMI8658C_REG_STATUSINT   0x2D
 #define QMI8658C_REG_ACC_X_L     0x35
+#define QMI8658C_REG_RST_RESULT  0x4D
+#define QMI8658C_REG_RESET       0x60
 #define QMI8658C_WHOAMI_EXPECTED 0x05
+#define QMI8658C_RST_EXPECTED    0x80
+
+#define QMI8658C_CTRL9_CMD_ACK              0x00
+#define QMI8658C_CTRL9_CMD_AHB_CLOCK_GATING 0x12
+
+/* CTRL1=0x40: ADDR_AI=1, BE=0 (little-endian), internal high-speed osc ON
+ * CTRL2=0x24: +-8 g (4096 LSB/g), 6DOF ODR=448.4 Hz (code 4)
+ * CTRL3=0x64: +-1024 dps (32 LSB/dps), 6DOF ODR=448.4 Hz (code 4)
+ * CTRL5=0x55: accel + gyro LPF enabled, mode 10 (5.39% of 448.4 Hz = 24.2 Hz anti-aliasing for 100 Hz polling)
+ * CTRL7=0x83: SyncSample=1 (register locking, §13.2) + accel + gyro enabled
+ * CTRL8=0x80: use STATUSINT.bit7 for CTRL9 handshake (§5.10.4) */
+#define QMI8658C_VAL_CTRL1       0x40
+#define QMI8658C_VAL_CTRL2       0x24
+#define QMI8658C_VAL_CTRL3       0x64
+#define QMI8658C_VAL_CTRL5       0x55
+#define QMI8658C_VAL_CTRL7       0x83
+#define QMI8658C_VAL_CTRL8       0x80
+#define QMI8658C_ACC_LSB_PER_G   4096.0f
 
 #define QMI8658C_CALIBRATION_COUNT 400
 
@@ -76,6 +101,52 @@ static esp_err_t read_regs(uint8_t reg, uint8_t *buf, size_t len) {
     return i2c_master_transmit_receive(dev_handle, &reg, 1, buf, len, pdMS_TO_TICKS(50));
 }
 
+// QMI8658A Section 5.10.4 WCtrl9 handshake using STATUSINT.bit7 (CTRL8.bit7 = 1).
+static bool qmi_ctrl9_cmd(uint8_t cmd) {
+    if (write_reg(QMI8658C_REG_CTRL9, cmd) != ESP_OK) {
+        return false;
+    }
+    uint8_t status_int = 0;
+    bool done = false;
+    for (int i = 0; i < 50; ++i) {
+        if (read_regs(QMI8658C_REG_STATUSINT, &status_int, 1) != ESP_OK) {
+            return false;
+        }
+        if (status_int & 0x80) {
+            done = true;
+            break;
+        }
+        vTaskDelay(pdMS_TO_TICKS(1));
+    }
+    if (!done) {
+        return false;
+    }
+    if (write_reg(QMI8658C_REG_CTRL9, QMI8658C_CTRL9_CMD_ACK) != ESP_OK) {
+        return false;
+    }
+    for (int i = 0; i < 50; ++i) {
+        if (read_regs(QMI8658C_REG_STATUSINT, &status_int, 1) != ESP_OK) {
+            return false;
+        }
+        if ((status_int & 0x80) == 0) {
+            return true;
+        }
+        vTaskDelay(pdMS_TO_TICKS(1));
+    }
+    return false;
+}
+
+static void imu_cleanup_bus(void) {
+    if (dev_handle) {
+        i2c_master_bus_rm_device(dev_handle);
+        dev_handle = nullptr;
+    }
+    if (bus_handle) {
+        i2c_del_master_bus(bus_handle);
+        bus_handle = nullptr;
+    }
+}
+
 static void calibration_bias_qmi8658c(void) {
     if (qmi_countInit == 0) {
         for (int i = 0; i < 3; i++) {
@@ -94,7 +165,7 @@ static void calibration_bias_qmi8658c(void) {
             gyro_bias[2] += gyro_z;
             qmi_countInit++;
         } else {
-            static const float kMaxGyroBiasDps = 5.0f;
+            static const float kMaxGyroBiasDps = 50.0f;
             for (int i = 0; i < 3; i++) {
                 acc_bias[i] /= (float)QMI8658C_CALIBRATION_COUNT;
                 gyro_bias[i] /= (float)QMI8658C_CALIBRATION_COUNT;
@@ -160,30 +231,73 @@ void imu_init() {
         return;
     }
 
-    /* 基本配置，参考 QMI8658C.cpp */
-    vTaskDelay(pdMS_TO_TICKS(10));
+    /* QMI8658A Section 3.3.1: wait >=15 ms after POR before I2C access (50 ms for margin). */
+    vTaskDelay(pdMS_TO_TICKS(50));
     uint8_t id = 0;
     ret = read_regs(QMI8658C_REG_WHO_AM_I, &id, 1);
     if (ret != ESP_OK || id != QMI8658C_WHOAMI_EXPECTED) {
         ESP_LOGE(TAG, "WHO_AM_I=0x%02X (expected 0x%02X)", id, QMI8658C_WHOAMI_EXPECTED);
-        i2c_master_bus_rm_device(dev_handle);
-        i2c_del_master_bus(bus_handle);
-        dev_handle = nullptr;
-        bus_handle = nullptr;
+        imu_cleanup_bus();
         return;
     }
 
-    write_reg(QMI8658C_REG_CTRL1, 0x40);
-    write_reg(QMI8658C_REG_CTRL7, 0x03);
-    write_reg(QMI8658C_REG_CTRL2, 0x04);
-    write_reg(QMI8658C_REG_CTRL3, 0x64);
-    write_reg(QMI8658C_REG_CTRL5, 0x00);
-
+    /* Section 5.9 & 7.4: Soft reset clears persistent state across MCU soft-reboot (max 15 ms, wait 50 ms). */
+    if (write_reg(QMI8658C_REG_RESET, 0xB0) != ESP_OK) {
+        ESP_LOGE(TAG, "Soft reset write failed");
+        imu_cleanup_bus();
+        return;
+    }
     vTaskDelay(pdMS_TO_TICKS(50));
+    uint8_t rst_result = 0;
+    if (read_regs(QMI8658C_REG_RST_RESULT, &rst_result, 1) != ESP_OK ||
+        rst_result != QMI8658C_RST_EXPECTED) {
+        ESP_LOGE(TAG, "Soft reset verify failed: 0x4D=0x%02X (expected 0x%02X)",
+                 rst_result, QMI8658C_RST_EXPECTED);
+        imu_cleanup_bus();
+        return;
+    }
+
+    /* Disable sensors first, configure interface/CTRL9 handshake, and disable internal AHB clock gating
+     * for I2C SyncSample locking (Section 13.2.1). */
+    if (write_reg(QMI8658C_REG_CTRL7, 0x00) != ESP_OK ||
+        write_reg(QMI8658C_REG_CTRL1, QMI8658C_VAL_CTRL1) != ESP_OK ||
+        write_reg(QMI8658C_REG_CTRL8, QMI8658C_VAL_CTRL8) != ESP_OK ||
+        write_reg(QMI8658C_REG_CAL1_L, 0x01) != ESP_OK ||
+        !qmi_ctrl9_cmd(QMI8658C_CTRL9_CMD_AHB_CLOCK_GATING)) {
+        ESP_LOGE(TAG, "Failed to configure CTRL1/CTRL8/AHB clock gating");
+        imu_cleanup_bus();
+        return;
+    }
+
+    /* Configure accel/gyro scale, ODR, and anti-aliasing LPF BEFORE enabling sensors with SyncSample. */
+    if (write_reg(QMI8658C_REG_CTRL2, QMI8658C_VAL_CTRL2) != ESP_OK ||
+        write_reg(QMI8658C_REG_CTRL3, QMI8658C_VAL_CTRL3) != ESP_OK ||
+        write_reg(QMI8658C_REG_CTRL5, QMI8658C_VAL_CTRL5) != ESP_OK ||
+        write_reg(QMI8658C_REG_CTRL7, QMI8658C_VAL_CTRL7) != ESP_OK) {
+        ESP_LOGE(TAG, "Failed to configure CTRL2/CTRL3/CTRL5/CTRL7");
+        imu_cleanup_bus();
+        return;
+    }
+
+    /* Table 8: Gyroscope Turn-On Time = 150 ms + 3/ODR (~157 ms at 448.4 Hz); wait 250 ms for margin. */
+    vTaskDelay(pdMS_TO_TICKS(250));
+
+    /* Read back CTRL1..CTRL8 to confirm configuration stuck cleanly. */
+    uint8_t cfg[8] = {0};
+    if (read_regs(QMI8658C_REG_CTRL1, cfg, sizeof(cfg)) != ESP_OK ||
+        cfg[0] != QMI8658C_VAL_CTRL1 || cfg[1] != QMI8658C_VAL_CTRL2 ||
+        cfg[2] != QMI8658C_VAL_CTRL3 || cfg[4] != QMI8658C_VAL_CTRL5 ||
+        cfg[6] != QMI8658C_VAL_CTRL7 || cfg[7] != QMI8658C_VAL_CTRL8) {
+        ESP_LOGE(TAG, "Config verify failed: CTRL1..8=%02X %02X %02X %02X %02X %02X %02X %02X",
+                 cfg[0], cfg[1], cfg[2], cfg[3], cfg[4], cfg[5], cfg[6], cfg[7]);
+        imu_cleanup_bus();
+        return;
+    }
 
     qmi_last_imu_time = esp_timer_get_time();
     imu_initialized = true;
-    ESP_LOGI(TAG, "QMI8658C initialized at 0x%02X", imu_i2c_addr);
+    ESP_LOGI(TAG, "QMI8658 initialized at 0x%02X (+-8g, +-1024dps, 448.4Hz, LPF 24.2Hz, SyncSample)",
+             imu_i2c_addr);
 }
 
 // ---------------------- 读取数据 ----------------------
@@ -193,6 +307,28 @@ long last_time = 0;
 bool imu_read_once() {
     if (!imu_initialized || !dev_handle) {
         return false;
+    }
+
+    /* QMI8658A Section 13.2.3 & 13.3: read STATUSINT (0x2D) to trigger SyncSample register lock,
+     * wait Data_Lock_Delay (>=12 us at 448.4 Hz) if newly locked, then burst-read 0x35..0x40 (GZ_H
+     * automatically releases the hardware lock). */
+    uint8_t status_int = 0;
+    bool ready = false;
+    for (int attempt = 0; attempt < 15; ++attempt) {
+        if (read_regs(QMI8658C_REG_STATUSINT, &status_int, 1) != ESP_OK) {
+            return false;
+        }
+        if (status_int & 0x03) {
+            ready = true;
+            break;
+        }
+        esp_rom_delay_us(200);
+    }
+    if (!ready) {
+        return false;
+    }
+    if ((status_int & 0x02) == 0) {
+        esp_rom_delay_us(20);
     }
 
     uint8_t data[12] = {0};
@@ -207,10 +343,10 @@ bool imu_read_once() {
     int16_t gyroy = (int16_t)(data[9] << 8 | data[8]);
     int16_t gyroz = (int16_t)(data[11] << 8 | data[10]);
 
-    /* 与 QMI8658C.cpp 相同的量程与轴映射，写入原 imu.cc 变量名 */
-    accel_x = -(float)accx / 16384.0f * 9.8f;
-    accel_y = -(float)accy / 16384.0f * 9.8f;
-    accel_z = (float)accz / 16384.0f * 9.8f;
+    /* +-8 g (4096 LSB/g), +-1024 dps (32 LSB/dps), preserving legacy imu.cc axis convention */
+    accel_x = -(float)accx / QMI8658C_ACC_LSB_PER_G * 9.8f;
+    accel_y = -(float)accy / QMI8658C_ACC_LSB_PER_G * 9.8f;
+    accel_z = (float)accz / QMI8658C_ACC_LSB_PER_G * 9.8f;
 
     gyro_y = (float)gyrox / 32768.0f * 1024.0f;
     gyro_x = (float)gyroy / 32768.0f * 1024.0f;

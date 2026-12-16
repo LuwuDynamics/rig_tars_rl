@@ -437,7 +437,7 @@ void tars_log_sample(const tars_log_imu_sample_t *s)
 {
     tars_log_imu_t t;
     for (int i = 0; i < 3; i++) {
-        t.acc[i] = to_i16(s->acc[i] * (16384.0f / 9.8f));
+        t.acc[i] = to_i16(s->acc[i] * (4096.0f / 9.8f));
         t.gyro[i] = to_i16(s->gyro[i] * 32.0f);
         t.up[i] = to_i16(s->up[i] * 10000.0f);
     }

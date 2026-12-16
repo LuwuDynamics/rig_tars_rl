@@ -29,7 +29,7 @@ typedef struct {
 } tars_log_tick_out_t;
 
 typedef struct {
-    int16_t acc[3];        /* raw LSB, 9.8/16384 m/s^2 (legacy imu.cc frame) */
+    int16_t acc[3];        /* raw LSB, 9.8/4096 m/s^2 (+-8 g, legacy imu.cc frame) */
     int16_t gyro[3];       /* raw LSB, 1/32 deg/s (legacy imu.cc frame: x/y swapped w.r.t. the accelerometer) */
     int16_t up[3];         /* attitude filter "up" vector in the robot frame, x10000 (0 until the filter runs) */
     uint8_t flags;         /* bit0 filter ready, bit1 IMU axis calibration present, bit2 learned mode on, bit3 dry run, bit4 IMU missing, bit5 an accelerometer axis is stuck at full scale */

@@ -157,7 +157,7 @@ static void gyro_bias_clear_window_(tars_gyro_bias_t *b)
 
 int tars_gyro_bias_start(tars_gyro_bias_t *b, const float acc[3], const float gyro[3], float mean_acc_out[3])
 {
-    if (fabsf(norm3_(acc) - TARS_G) < 1.5f && norm3_(gyro) < 0.5f) {
+    if (fabsf(norm3_(acc) - TARS_G) < 1.5f && norm3_(gyro) < 1.0f) {
         for (int k = 0; k < 3; k++) {
             b->acc[k] += acc[k];
             b->sum[k] += gyro[k];

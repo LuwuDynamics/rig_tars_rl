@@ -315,7 +315,7 @@ void imu_task(void *)
             sm.acc[0] = accel_x; sm.acc[1] = accel_y; sm.acc[2] = accel_z;
             sm.gyro[0] = gyro_x; sm.gyro[1] = gyro_y; sm.gyro[2] = gyro_z;
             for (int k = 0; k < 3; k++) sm.up[k] = filt_ready ? up_local[k] : 0.0f;
-            const bool railed = fabsf(accel_x) > 19.0f || fabsf(accel_y) > 19.0f || fabsf(accel_z) > 19.0f;      /* a stuck accelerometer channel */
+            const bool railed = fabsf(accel_x) > 75.0f || fabsf(accel_y) > 75.0f || fabsf(accel_z) > 75.0f;      /* a stuck accelerometer channel (+-8 g full scale = +-78.4 m/s^2) */
             sm.flags = (uint8_t)((filt_ready ? 1 : 0) | (s_calibrated ? 2 : 0) | (s_enabled ? 4 : 0) | (s_dry_run ? 8 : 0) | (imu_is_initialized() ? 0 : 16) |
                                  (railed ? 32 : 0));
             sm.state = s_enabled ? (int8_t)s_ctrl.state : (int8_t)-1;

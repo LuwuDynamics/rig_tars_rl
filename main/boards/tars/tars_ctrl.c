@@ -51,7 +51,7 @@ void tars_ctrl_init(tars_ctrl_t *c)
     c->speed_lo = 14.0f;
     c->speed_hi = 20.0f;
     c->speed_kmin = 0.70f;
-    c->speed_kmax = 0.90f;
+    c->speed_kmax = 1.00f;
     c->eps_max = 0.30f;
     c->straight = 1;                 /* heading hold ON from power-up (tested on the real robot, REPORT section 19); `learn straight off` switches it off for experiments */
     c->hold_kp = 1.5f;               /* stroke fraction per rad of heading error (about 2.6 % per degree).  The real robot turns 2.5..3.5 times less per unit of stroke
@@ -219,11 +219,16 @@ static float interp_lin_(const float *v, int n, float tend, float t)
     return v[i] + (v[i + 1] - v[i]) * u;
 }
 
-/* CMA-ES side-lying escape keyframes (calibrated sim: side_r 29/30, side_l 30/30, ~0.9 s).
- * qu = upper arm, ql = lower arm on the floor, zz = lift [m]. Mirror hl/hr for left vs right side. */
-static const float kSideQu[8] = {-2.2091f,  0.1334f,  1.6780f, -1.1422f,  1.6398f, -1.7794f, -0.9220f,  0.8531f};
-static const float kSideQl[8] = { 2.2199f, -0.5996f, -2.2844f,  2.3431f, -1.2111f,  2.0655f, -1.7777f,  1.6567f};
-static const float kSideZ[8]  = {-0.00523f, 0.01150f, -0.00998f, -0.00005f, 0.00883f, 0.01220f, 0.01243f, -0.00224f};
+/* CMA-ES low-friction side-lying escape keyframes (12 KF over 2.6 s; trained across mu = 0.14..0.70 with
+ * calibrated command delay/quantization). Uses lower-arm pivot + slider COM slam + upper-arm inertial whip.
+ * Attempt 1 uses kSide (+1), Attempt 2 flips hip sign (-1) to tip over the opposite edge, Attempt 3 uses
+ * complementary specialist kSide2. Mirror hl/hr for left (-1) vs right (+1) side-lying. */
+static const float kSideQu[12]  = {-1.0632f,  0.5039f,  1.2536f, -2.2961f, -2.3028f, -2.3011f,  2.2106f, -0.8297f,  1.6757f,  1.5280f,  0.4266f, -1.7403f};
+static const float kSideQl[12]  = { 1.7281f, -2.3224f,  0.1633f, -0.2941f,  2.2443f,  2.2449f, -1.9747f,  0.9896f, -2.1054f,  0.3722f,  0.2933f,  0.6923f};
+static const float kSideZ[12]   = {-0.00159f, -0.01039f, 0.01367f, 0.01112f, -0.01387f, 0.01091f, 0.01364f, 0.01386f, 0.01348f, 0.01400f, 0.00531f, 0.00401f};
+static const float kSide2Qu[12] = { 0.6076f, -2.1690f,  1.2571f, -1.1189f,  2.2858f, -1.1862f, -0.7473f, -0.4995f,  1.1140f, -1.4527f,  1.3250f,  0.2211f};
+static const float kSide2Ql[12] = {-1.6463f, -0.7396f,  2.0143f, -1.1432f, -2.3178f,  0.6712f,  1.1833f, -1.7369f,  1.1391f, -2.1557f, -0.6108f, -1.4713f};
+static const float kSide2Z[12]  = { 0.01197f,  0.00776f, 0.00803f, 0.01274f,  0.01336f, 0.01127f, 0.00838f, 0.01223f, 0.00515f, 0.01091f, -0.01330f, 0.01157f};
 
 /* CMA-ES fast forward/backward tip (0 -> 90 deg, calibrated sim: 30/30 in 0.70 s). */
 static const float kTipFwdQ[7]  = {0.0f,  2.2871f, 0.6376f,  0.7179f,  0.1943f, -0.0494f, 0.0f};
@@ -559,19 +564,25 @@ void tars_ctrl_step(tars_ctrl_t *c, const float up[3], const float gyro[3], floa
         int clear = 0;
         float tmax = 2.4f;
         if (c->recover_kind == 2) {
-            /* Upside-down (up[2] < -0.5): retract arms away from floor (z=-0.014) and whip hips to tip cleanly onto front/back */
-            tmax = 1.35f;
-            if (c->t_state < 0.30f) { tl = tr = 0.0f; tz = -0.014f; }
-            else if (c->t_state < 0.65f) { tl = tr = 2.2f; tz = -0.014f; }
-            else if (c->t_state < 1.00f) { tl = tr = -2.2f; tz = -0.014f; }
+            /* Upside-down (up[2] < -0.5): extend arms past head onto floor (z=+0.014 handstand),
+             * pitch torso directly onto its back (screen up, +1.95 rad), then retract arms & home hips.
+             * Wait until arms retract (t >= 1.05 s) before clearing to FALLEN so it cannot roll back upside-down. */
+            tmax = 1.50f;
+            if (c->t_state < 0.25f) { tl = tr = 0.0f; tz = 0.014f; }
+            else if (c->t_state < 0.65f) { tl = tr = 1.95f; tz = 0.014f; }
+            else if (c->t_state < 1.15f) { tl = tr = 0.0f; tz = -0.014f; }
             else { tl = tr = 0.0f; tz = 0.0f; }
-            clear = (up[2] > -0.35f && fabsf(up[0]) > 0.65f) || (up[2] > 0.5f);
+            clear = (up[2] > 0.5f) || (c->t_state >= 1.05f && up[2] > -0.35f && fabsf(up[0]) > 0.65f);
         } else {
-            /* Side-lying: CMA-ES 8-keyframe escape over 2.4 s; +1 = right arm on floor (left=upper), -1 = left arm on floor (right=upper) */
-            tmax = 2.4f;
-            const float qu = interp_lin_(kSideQu, 8, 2.4f, c->t_state);
-            const float ql_ = interp_lin_(kSideQl, 8, 2.4f, c->t_state);
-            tz = interp_lin_(kSideZ, 8, 2.4f, c->t_state);
+            /* Side-lying: 3-attempt low-friction CMA-ES cascade (12 KF over 2.6 s):
+             *   attempt 1: kSide (+1), attempt 2: kSide (-1 opposite edge), attempt 3+: kSide2 (+1 specialist).
+             *   recover_kind = +1 => right arm on floor (left=upper), -1 => left arm on floor (right=upper). */
+            tmax = 2.6f;
+            const int use_spec = (c->attempts >= 3);
+            const float sgn = (c->attempts == 2) ? -1.0f : 1.0f;
+            const float qu = sgn * interp_lin_(use_spec ? kSide2Qu : kSideQu, 12, 2.6f, c->t_state);
+            const float ql_ = sgn * interp_lin_(use_spec ? kSide2Ql : kSideQl, 12, 2.6f, c->t_state);
+            tz = interp_lin_(use_spec ? kSide2Z : kSideZ, 12, 2.6f, c->t_state);
             if (c->recover_kind > 0) { tl = qu; tr = ql_; } else { tl = ql_; tr = qu; }
             clear = (fabsf(up[1]) < 0.40f);
         }
@@ -665,20 +676,21 @@ void tars_ctrl_step(tars_ctrl_t *c, const float up[3], const float gyro[3], floa
                     }
                 }
             } else if (c->roll_phase == 3) {
+                /* Stalled upside-down during a flip: handstand-tilt (z=+0.014, q=+dir*1.95) onto target face, then retract */
                 float qd = 0.0f, zd = 0.0f;
-                if (c->roll_t < 0.25f) { qd = 0.0f; zd = -0.014f; }
-                else if (c->roll_t < 0.55f) { qd = -dir * 2.2f; zd = -0.014f; }
-                else if (c->roll_t < 0.90f) { qd = dir * 2.2f; zd = -0.014f; }
+                if (c->roll_t < 0.25f) { qd = 0.0f; zd = 0.014f; }
+                else if (c->roll_t < 0.65f) { qd = dir * 1.95f; zd = 0.014f; }
+                else if (c->roll_t < 1.15f) { qd = 0.0f; zd = -0.014f; }
                 c->roll_q[0] = slew_(c->roll_q[0], qd, c->nn_hip_rate, dt);
                 c->roll_q[1] = slew_(c->roll_q[1], qd, c->nn_hip_rate, dt);
                 c->roll_q[2] = slew_(c->roll_q[2], zd, c->nn_lift_rate, dt);
-                if (dir * up[0] > 0.68f) {
+                if (c->roll_t >= 1.05f && dir * up[0] > 0.68f) {
                     if (c->roll_revs + 1 >= c->roll_target_revs || !c->getup_nn_fn) {
                         c->roll_revs++; c->motion_end = 1; done = 1;
                     } else {
                         c->roll_phase = 6; c->roll_t = 0.0f;
                     }
-                } else if (c->roll_t > 1.30f) {
+                } else if (c->roll_t > 1.45f) {
                     c->roll_retries++; c->roll_phase = 4; c->roll_t = 0.0f;
                     if (c->roll_retries > 2) { c->motion_end = 1; done = 1; }
                 }
